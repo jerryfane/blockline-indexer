@@ -21,10 +21,12 @@ fn rules() -> Rules {
             Epoch {
                 height: 105,
                 mint_sats: 10_000,
+                btc_usd: 100_000,
             },
             Epoch {
                 height: 110,
                 mint_sats: 20_000,
+                btc_usd: 80_000,
             },
         ],
     }
@@ -50,7 +52,7 @@ fn claim(plot: u32, buyer: u8) -> Transaction {
             OutPoint::new(Txid::from_byte_array([buyer; 32]), 0),
             wire::claim_witness(plot),
         )],
-        output: vec![out(buyer, 1000), out(3, 10_000)],
+        output: vec![out(buyer, 546), out(3, 12_000)],
     }
 }
 fn action(anchor: OutPoint, code: u8, mut output: Vec<TxOut>) -> Transaction {
@@ -73,7 +75,7 @@ fn action(anchor: OutPoint, code: u8, mut output: Vec<TxOut>) -> Transaction {
 }
 fn apply(registry: &mut Registry, log: &mut Vec<Event>, tx: &Transaction) {
     registry
-        .index(105, log.len() as u32 + 1, tx, |_| Ok(out(7, 12_000)), log)
+        .index(105, log.len() as u32 + 1, tx, |_| Ok(out(7, 15_000)), log)
         .unwrap();
 }
 fn anchor(registry: &Registry) -> OutPoint {
@@ -85,14 +87,16 @@ fn first_valid_reveal_wins_even_with_competing_candidates() {
     let rules = rules();
     let mut r = Registry::new(&rules, &[]).unwrap();
     let mut log = vec![];
-    for plot in [0, 4, 14, 41, 162, 576, 755, 1019, 210000, 842105, 2_100_001] {
+    for plot in [
+        0, 4, 14, 41, 162, 576, 755, 1019, 210000, 842105, 900000, 2_100_001,
+    ] {
         assert!(!buildable(plot), "{plot}")
     }
     let first = claim(104, 1);
     let second = claim(104, 2);
     for tx in [&second, &first] {
         assert_eq!(
-            r.candidate(105, tx, |_| Ok(out(7, 12_000))).unwrap(),
+            r.candidate(105, tx, |_| Ok(out(7, 15_000))).unwrap(),
             Some(104)
         )
     }
@@ -117,6 +121,33 @@ fn first_valid_reveal_wins_even_with_competing_candidates() {
 }
 
 #[test]
+fn exact_postage_and_two_dollar_service_are_separate_from_price() {
+    let mut rules = rules();
+    rules.epochs[0].btc_usd = 46_631;
+    let mut registry = Registry::new(&rules, &[]).unwrap();
+    let mut tx = claim(104, 1);
+    for (postage, payment) in [
+        (545, 14289),
+        (547, 14289),
+        (1000, 14289),
+        (546, 10000),
+        (546, 14288),
+        (546, 14290),
+        (546, 14289),
+    ] {
+        tx.output = vec![out(1, postage), out(3, payment)];
+        apply(&mut registry, &mut vec![], &tx);
+        assert_eq!(
+            registry.titles.contains_key(&104),
+            postage == 546 && payment == 14289
+        );
+    }
+    assert_eq!(registry.titles[&104].paid_sats, 10_000);
+    rules.epochs[0].btc_usd = 0;
+    assert!(rules.validate().is_err());
+}
+
+#[test]
 fn historical_price_changes_at_boundary_and_prevout_must_be_taproot() {
     let rules = rules();
     let r = Registry::new(&rules, &[]).unwrap();
@@ -126,7 +157,7 @@ fn historical_price_changes_at_boundary_and_prevout_must_be_taproot() {
         Some(104)
     );
     assert_eq!(r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(), None);
-    tx.output[1] = out(3, 20000);
+    tx.output[1] = out(3, 22500);
     assert_eq!(
         r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(),
         Some(104)
@@ -142,7 +173,7 @@ fn historical_price_changes_at_boundary_and_prevout_must_be_taproot() {
     assert!(r
         .candidate(110, &tx, |_| bail!("node unavailable"))
         .is_err());
-    tx.output[1] = out(2, 20000);
+    tx.output[1] = out(2, 22500);
     assert_eq!(r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(), None);
 }
 
@@ -154,7 +185,7 @@ fn listing_is_opt_in_and_each_sale_resets_it() {
     let tx = claim(104, 1);
     apply(&mut r, &mut log, &tx);
     for code in *b"LU" {
-        let t = action(anchor(&r), code, vec![out(1, 1000)]);
+        let t = action(anchor(&r), code, vec![out(1, 546)]);
         apply(&mut r, &mut log, &t);
         assert_eq!(r.titles[&104].listed, code == b'L');
     }
@@ -162,7 +193,7 @@ fn listing_is_opt_in_and_each_sale_resets_it() {
     for i in 0..24 {
         let seller = 1 + i % 2;
         let buyer = 3 - seller;
-        let listing = action(anchor(&r), b'L', vec![out(seller, 1000)]);
+        let listing = action(anchor(&r), b'L', vec![out(seller, 546)]);
         apply(&mut r, &mut log, &listing);
         let next = (price * 13 + 5) / 10;
         let fee = (next - price) / 5;
@@ -170,7 +201,7 @@ fn listing_is_opt_in_and_each_sale_resets_it() {
             anchor(&r),
             b'S',
             vec![
-                out(buyer, 1000),
+                out(buyer, 546),
                 out(seller, next - fee),
                 out(3, fee),
                 out(buyer, 3000),
@@ -204,13 +235,13 @@ fn invalid_spends_never_transfer_rights_or_reopen_claims() {
         let mut log = vec![];
         apply(&mut r, &mut log, &claim(104, 1));
         if case != 0 {
-            let list = action(anchor(&r), b'L', vec![out(1, 1000)]);
+            let list = action(anchor(&r), b'L', vec![out(1, 546)]);
             apply(&mut r, &mut log, &list);
         }
         let mut sale = action(
             anchor(&r),
             b'S',
-            vec![out(2, 1000), out(1, 12400), out(3, 600)],
+            vec![out(2, 546), out(1, 12400), out(3, 600)],
         );
         match case {
             0 => {}
@@ -220,8 +251,8 @@ fn invalid_spends_never_transfer_rights_or_reopen_claims() {
             4 => sale.output[1] = out(2, 12400),
             5 => sale.output.truncate(1),
             6 => sale.input.swap(0, 1),
-            7 => sale.output[0] = out(1, 1000),
-            8 => sale.output[0] = out(2, 999),
+            7 => sale.output[0] = out(1, 546),
+            8 => sale.output[0] = out(2, 1000),
             9 => sale.output.insert(3, out(1, 500)),
             _ => sale.output[2] = out(3, 601),
         }
@@ -242,19 +273,19 @@ fn reorg_restores_listing_and_discards_pending_view() {
     let mut r = Registry::new(&rules, &[]).unwrap();
     let mut history = vec![];
     apply(&mut r, &mut history, &claim(104, 1));
-    let listing = action(anchor(&r), b'L', vec![out(1, 1000)]);
+    let listing = action(anchor(&r), b'L', vec![out(1, 546)]);
     apply(&mut r, &mut history, &listing);
     let sale = action(
         anchor(&r),
         b'S',
-        vec![out(2, 1000), out(1, 12400), out(3, 600)],
+        vec![out(2, 546), out(1, 12400), out(3, 600)],
     );
     r.index(106, 1, &sale, |_| unreachable!(), &mut history)
         .unwrap();
     let a = BlockHash::from_byte_array([1; 32]);
     let b = BlockHash::from_byte_array([2; 32]);
     let mut state = State {
-        version: 1,
+        version: 2,
         rules,
         height: 106,
         tip: b,
