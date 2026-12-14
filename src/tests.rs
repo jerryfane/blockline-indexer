@@ -83,6 +83,22 @@ fn anchor(registry: &Registry) -> OutPoint {
 }
 
 #[test]
+fn lake_reservation_moves_off_the_district_corner() {
+    let rules = rules();
+    let registry = Registry::new(&rules, &[]).unwrap();
+    for (plot, expected) in [(1583, Some(1583)), (45824, None)] {
+        let mut tx = claim(plot, 1);
+        tx.output[1] = out(3, 22500);
+        assert_eq!(
+            registry
+                .candidate(46000, &tx, |_| Ok(out(7, 25000)))
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn first_valid_reveal_wins_even_with_competing_candidates() {
     let rules = rules();
     let mut r = Registry::new(&rules, &[]).unwrap();
@@ -285,7 +301,7 @@ fn reorg_restores_listing_and_discards_pending_view() {
     let a = BlockHash::from_byte_array([1; 32]);
     let b = BlockHash::from_byte_array([2; 32]);
     let mut state = State {
-        version: 2,
+        version: STATE_VERSION,
         rules,
         height: 106,
         tip: b,
