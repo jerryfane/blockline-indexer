@@ -83,10 +83,15 @@ fn anchor(registry: &Registry) -> OutPoint {
 }
 
 #[test]
-fn lake_reservation_moves_off_the_district_corner() {
+fn lake_reservations_cover_new_water_and_expanded_banks_but_not_dry_corners() {
     let rules = rules();
     let registry = Registry::new(&rules, &[]).unwrap();
-    for (plot, expected) in [(1583, Some(1583)), (45824, None)] {
+    for (plot, expected) in [
+        (1583, Some(1583)),
+        (2191, None),
+        (3892, None),
+        (45824, None),
+    ] {
         let mut tx = claim(plot, 1);
         tx.output[1] = out(3, 22500);
         assert_eq!(

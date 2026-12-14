@@ -100,17 +100,17 @@ blockline-indexer quote LAST_PAID_SATS
 
 ### Map and registry identity
 
-Plot `h` is keyed by **height**, not block hash. The [v23 survey](plots.bin) fixes **1,215,651 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
+Plot `h` is keyed by **height**, not block hash. The [v24 survey](plots.bin) fixes **1,188,112 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 3); this survey and postage are incompatible with the earlier rehearsal.
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 4); this survey and postage are incompatible with the earlier rehearsal.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
 
-[`plots.bin`](plots.bin) is normative. Read byte `h / 8`, bit `h % 8`, least significant bit first. A set bit means buildable. The frozen v23 survey used `landSurvey(blockline.scene.walk).reason(h)` with the frontier at 2,100,000, no live updates and no edits. An empty reason meant buildable. Each lake and its protected banks fit within one district. Compared with v22, 205,447 plots became buildable and 10,217 became reserved. For example, #1583 is now dry and #45824 is public water. The new survey is for a fresh test registry, not a change to existing live deeds.
+[`plots.bin`](plots.bin) is normative. Read byte `h / 8`, bit `h % 8`, least significant bit first. A set bit means buildable. The frozen v24 survey used `landSurvey(blockline.scene.walk).reason(h)` with the frontier at 2,100,000, no live updates and no edits. An empty reason meant buildable. Each lake and its protected banks fit within one district. The 2,230 lakes occupy non-neighbouring districts. Compared with v23, 808 plots became buildable and 28,347 became reserved. For example, #2191 is new public water and #3892 is part of an expanded lake reserve. The new survey is for a fresh test registry, not a change to existing live deeds.
 
 ```text
-SHA-256  189de4a584ae207aada7b7a7859a3ea056e9a709252bee27faeeda1e04c55ff5
+SHA-256  a0263b0ddafa81befca12b7fa8f4301205c708f0e383d21e9eb2c3522813440d
 ```
 Epoch heights must be positive and strictly increasing. Use the last epoch whose height is at or below the containing block. The minimum mint is 10,000 sats. A claim in block `H` must refer to a plot `h < H`.
 
