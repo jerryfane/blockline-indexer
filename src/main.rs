@@ -16,6 +16,7 @@ use std::{
     path::Path,
 };
 
+const STATE_VERSION: u32 = 3;
 const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer quote PREVIOUS_SATS";
 
 #[derive(Serialize, Deserialize)]
@@ -35,7 +36,10 @@ impl State {
     fn load(path: &Path) -> Result<Self> {
         let state: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         state.rules.validate()?;
-        ensure!(state.version == 2, "unsupported index version");
+        ensure!(
+            state.version == STATE_VERSION,
+            "survey changed; rebuild into a new file"
+        );
         let expected = (state.height + 1).saturating_sub(state.rules.epochs[0].height) as usize;
         ensure!(
             state.blocks.len() == expected
@@ -210,7 +214,7 @@ fn run(args: &[String]) -> Result<Value> {
                 saved
             } else {
                 State {
-                    version: 2,
+                    version: STATE_VERSION,
                     rules,
                     height: 0,
                     tip: genesis,
