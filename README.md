@@ -1,80 +1,211 @@
-# Blockline land indexer
+<p align="center">
+  <img src="assets/blockline.png" width="100%" alt="Blockline Land Indexer — a steam train crossing a mountain valley at sunset">
+</p>
 
-An independent Rust reader for Blockline deeds. It derives titles from Bitcoin blocks, not from a publisher database. No parent inscription, privileged issuer, pre-mint, wallet connection or OrdStudio account is required. The indexer never signs, reserves plots or broadcasts transactions.
+<p align="center">
+  <strong>Who owns plot #104? Ask Bitcoin Core.</strong><br>
+  A Rust reference indexer for land deeds in <a href="https://app.ordstudio.app/d/ZLOu5FCFSIoh">Blockline</a>.
+</p>
 
-**Experimental protocol v1. No production deployment or official treasury. Use regtest.** A transfer of the physical inscription outside the protocol freezes the plot. A losing claim still pays its Bitcoin outputs. Do not send funds or list a real inscription using these rules.
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#run-a-local-index">Run a local index</a> ·
+  <a href="#protocol-v1">Protocol v1</a> ·
+  <a href="#contributing">Contributing</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
 
-## Run
+A Bitcoin block height is a place on the Blockline map. A player can claim a buildable plot by inscribing a deed. From then on, the indexer follows that deed through listings, sales and chain reorganizations.
 
-Use Rust 1.85+ and Bitcoin Core with `txindex=1`, available block data and `bitcoin-cli` on PATH (or set `BITCOIN_CLI` to its path). Wait for Core to finish syncing the transaction index. The node validates Bitcoin; this reader parses a strict subset of Ord envelopes directly. No second ord database is required. Use only a trusted local node, configuration and state directory.
+Anyone with the same rules and Bitcoin blocks can reconstruct the registry. No publisher database, privileged minter or `ord` index required. The CLI reads transactions; it never signs or broadcasts them.
+
+> [!WARNING]
+> **Experimental · regtest only.** There is no live deployment or official treasury. The world demo simulates ownership. Don't use real funds: a losing claim can still pay, and an ordinary wallet transfer can permanently freeze a deed.
+
+## Quickstart
+
+Try a resale quote with **Rust 1.85+**. No node or wallet needed.
 
 ```sh
-cargo test --locked
-cargo build --locked
-./target/debug/blockline-indexer quote 10000
+git clone --branch protocol-v1 https://github.com/jerryfane/blockline-indexer.git
+cd blockline-indexer
+cargo run --locked -- quote 10000
 ```
 
-This returns a 13,000 sat sale: 12,400 to the seller and 600 to the treasury. It is not a request for payment.
+A plot last bought for **10,000 sats** can sell for **13,000 sats**. The seller receives **12,400** and the treasury receives **600**. The fee is 20% of the gain, not 20% of the sale price. Bitcoin transaction fees are separate.
 
-For an isolated regtest chain with a loaded wallet, create a **test** treasury address. All participants must use the same rules file, including the same address. Keep local files outside this checkout.
+## Run a local index
+
+Use an isolated Bitcoin Core regtest node with `txindex=1`, a synced transaction index and historical blocks available. Put `bitcoin-cli` on `PATH` or set `BITCOIN_CLI` to its executable path. Use cookie authentication rather than putting passwords on the command line.
+
+### 1. Choose the rules once
+
+This example uses a loaded regtest wallet to generate a test treasury address. **Reuse the resulting file** across runs and peers. Generating another address creates a different registry. Reading the chain doesn't require a wallet.
 
 ```sh
 mkdir -p ../blockline-data
 address=$(bitcoin-cli -regtest getnewaddress '' bech32m)
-printf '{"network":"regtest","treasury":"%s","epochs":[{"height":105,"mint_sats":10000}]}\n' "$address" > ../blockline-data/rules.json
+printf '{"network":"regtest","treasury":"%s","epochs":[{"height":105,"mint_sats":10000}]}\n' \
+  "$address" > ../blockline-data/rules.json
+```
+
+### 2. Sync and look up a plot
+
+```sh
+cargo build --locked
 ./target/debug/blockline-indexer sync ../blockline-data/rules.json ../blockline-data/index.json --mempool -- -regtest
 ./target/debug/blockline-indexer plot ../blockline-data/index.json 104
 ```
 
-`sync` takes a snapshot, not a subscription. Run again for new blocks or mempool changes. Only one writer per index. Bitcoin CLI options follow `--`; use cookie authentication, not passwords on the command line. The first run reads blocks from the first epoch height. Each later run checks the chain, removes events after the common ancestor, builds forward in block order and replaces the state file atomically. Use a fresh path to rebuild; never import a peer's state as proof. `plot` reads that local snapshot and includes its hash and height. It is not a live check.
+`plot` reads the saved snapshot, not the live node. Plot #104 is buildable, but its block must exist before it can be claimed. Under these rules the first eligible reveal is in block #105.
 
-`--mempool` inspects this node's view, including conflicting candidates for the same plot. A positive match makes a plot **pending**, not owned. No pending record survives a successful fresh scan unless observed again. Without a scan the status is **unclaimed**, not **available**. A failure is not an empty pool: check the command's exit code and don't present an old snapshot as current. A full scan makes one CLI call per pending transaction; it is intended for small networks, not a busy public explorer.
+| Status | What a client should show |
+| :--- | :--- |
+| `protected` | Reserved terrain. Never offer a claim. |
+| `unformed` | The chain hasn't reached this plot yet. |
+| `inactive` | Minting hasn't started under these rules. |
+| `unclaimed` | No confirmed deed. The mempool wasn't checked. |
+| `available` | No confirmed deed or valid pending claim in this scan. |
+| `pending` | One or more valid candidates seen. Disable minting; nobody has won yet. |
+| `owned` / `listed` | An active deed, off market or explicitly offered for sale. |
+| `frozen` | An invalid spend ended the deed's rights. The plot cannot be reclaimed. |
 
-## Consensus rules for the experiment
-
-### Identity, land and amounts
-
-* The deployment is identified by the Bitcoin network, protocol version, eligibility bitmap and exact rules (treasury and ordered mint epochs). There is no default mainnet deployment. Different settings are different registries. A rule change requires explicit agreement and a new snapshot; never reprice historical transactions using a live USD feed.
-* `plots.bin` is the canonical v21 survey, not a mint. For plot `h` in `0..=2100000`, bit `h % 8` of byte `h / 8` (least significant bit first) is one iff buildable. Everything else is protected. The map contains 1,240,819 eligible plots. SHA-256: `2b4af62a076dd28d5c565927a1368573a911bcf53aa5f16a7192ea5d3b18d515`. It freezes results from the v21 local world's `landSurvey(blockline.scene.walk).reason(h)` with frontier height 2,100,000, no live updates, and no edits: empty reason means eligible. Stations, the Tree of Life, roads, homes and other public space stay out. Future cosmetic or terrain changes cannot rewrite titles. Examples: #104 buildable; #0 protected; #842105 rail corridor.
-* A plot maps to a Bitcoin **height**, not a block hash. Only plots below the containing block's height exist for this purpose. Epoch heights are positive, strictly increasing; use the last epoch effective at or before the containing height. Minimum mint 10,000 sats. The inaugural purchase goes to the configured P2TR treasury. The separate proposed $2 asset creation fee does **not** apply to deeds.
-* All title outputs are exactly 1,000 sats at output 0, to a valid Taproot key other than the treasury. Postage follows the inscription. The owner is the exact output script, not an account, identity or wallet label.
-
-### Claim
-
-The first valid reveal wins by `(height, transaction position, inscription index)` on the active chain, never by arrival time, transaction ID, commit order or fee rate. V1 allows only one envelope, so the index is always `i0`. Its inscription ID is permanent. A claim transaction has one input spending a P2TR output, empty scriptSig and exactly three witness items: a 64-byte signature, the script below, and a 33-byte control block with leaf version `0xc0` (either parity). No annex. All pushes use direct byte lengths, including `01 01` for the tag. The script is:
+<details>
+<summary><strong>Sync, reorgs and snapshot safety</strong></summary>
 
 ```text
-<32-byte x-only key> OP_CHECKSIG OP_0 OP_IF <ord> <01> <application/json> OP_0 <body> OP_ENDIF
+blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]
+blockline-indexer plot STATE.json HEIGHT
+blockline-indexer quote LAST_PAID_SATS
 ```
 
-The body must be byte-for-byte this ASCII form, substituting a canonical unsigned decimal height without leading zeros:
+- The first sync starts at the first mint epoch. Later runs find the common ancestor, discard orphaned events and replay the active chain in order. A successful sync replaces the snapshot atomically.
+- Use one writer per snapshot. Only load trusted local state. To rebuild independently, sync to a fresh path. If sync fails, don't present an old snapshot as current.
+- `--mempool` adds a point-in-time view, not a reservation. Nodes can disagree. Refresh it with each sync. This reference scanner makes a CLI call per pending transaction and is intended for small test networks.
+- Arguments after `--` go to Bitcoin Core. Keep the network consistent with the rules file.
+
+</details>
+
+## Protocol v1
+
+**One plot, one winning reveal, one active title output.** A deed starts off market. Listing is opt-in and every sale returns the plot to the unlisted state. Neighbouring plots can look like one estate in the world while retaining independent deeds.
+
+| Action | Required state | Result |
+| :--- | :--- | :--- |
+| Claim | Buildable, unclaimed | First valid confirmed reveal creates the deed. |
+| List · `BL1L` | Owned | Same owner, now listed. |
+| Withdraw · `BL1U` | Listed | Same owner, off market. |
+| Sell · `BL1S` | Listed | Buyer owns the deed, off market at the new last-paid price. |
+| Any other title spend | Owned or listed | Frozen. No active rights remain. |
+
+### Map and registry identity
+
+Plot `h` is keyed by **height**, not block hash. The [v21 survey](plots.bin) fixes **1,240,819 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, home and reserved corridors such as #842105 stay public.
+
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Prices are in sats; there is no live exchange-rate feed or asset-inscription fee in the land rules.
+
+<details>
+<summary><strong>Bitmap encoding and mint epochs</strong></summary>
+
+[`plots.bin`](plots.bin) is normative. Read byte `h / 8`, bit `h % 8`, least significant bit first. A set bit means buildable. The frozen v21 survey used `landSurvey(blockline.scene.walk).reason(h)` with the frontier at 2,100,000, no live updates and no edits. An empty reason meant buildable.
+
+```text
+SHA-256  2b4af62a076dd28d5c565927a1368573a911bcf53aa5f16a7192ea5d3b18d515
+```
+
+Epoch heights must be positive and strictly increasing. Use the last epoch whose height is at or below the containing block. The minimum mint is 10,000 sats. A claim in block `H` must refer to a plot `h < H`.
+
+</details>
+
+### Claim priority
+
+The first valid reveal wins by **block height → transaction position → inscription index**. V1 accepts only `i0`. The winning inscription ID stays with the plot through resales. Commit time, fee rate, mempool arrival and transaction ID don't break ties.
 
 ```json
 {"p":"blockline","v":1,"op":"claim","block":104}
 ```
 
-Exactly two outputs: the title, then the full mint price to the treasury. Fund the commit appropriately; no reveal change. A different inscription with the same body is not another title. Indexers cannot prevent a competing reveal, refund losing transactions or guarantee exclusivity in the mempool.
+<details>
+<summary><strong>Exact reveal and title format</strong></summary>
 
-### Opt-in listing, withdrawal and settlement
+The body is canonical ASCII, byte for byte as above. Only the unsigned decimal height varies. No leading zeroes, whitespace, extra fields or trailing newline.
 
-The current outpoint is authoritative. A transaction spending it must put it first, keep the sat at offset zero in output 0, have at least one additional funding input, and spend no other active title. Input 0 must have empty scriptSig and one 64-byte Taproot key-path signature (default sighash). Core enforces the signature. The last output is exactly zero sats and `OP_RETURN 04` followed by four ASCII bytes:
+The reveal spends one P2TR input with empty `scriptSig` and exactly three witness items:
 
-| Bytes | Preconditions | Outputs before the marker, in order |
-|---|---|---|
-| `BL1L` | Owned, not listed | Same owner title; optional change |
-| `BL1U` | Listed | Same owner title; optional change |
-| `BL1S` | Listed | New owner title; exact seller proceeds to the previous owner script; exact service fee to treasury; optional change to the new owner script |
+1. A 64-byte signature.
+2. The following tapscript, using direct length pushes (the tag is `01 01`, not `OP_1`):
 
-A listing is **not** a spending authorization. The current holder still signs the specific settlement. List and withdraw cost a transaction each. A new owner always starts unlisted. No bundled sales. Prices use integer sats:
+   ```text
+   <32-byte x-only key> OP_CHECKSIG OP_0 OP_IF <ord> <01> <application/json> OP_0 <body> OP_ENDIF
+   ```
+
+3. A 33-byte control block with leaf version `0xc0`, either parity. No annex.
+
+There are exactly two outputs, in order:
+
+| Index | Destination | Value |
+| ---: | :--- | ---: |
+| 0 | Owner's P2TR title | 1,000 sats |
+| 1 | Treasury P2TR | Full epoch mint price |
+
+Fund the commit for postage, mint and network fee. There is no reveal change output. Every live title is output 0 with exactly 1,000 sats, at a P2TR script distinct from the treasury. The script identifies the owner. The inscribed sat stays at offset zero.
+
+</details>
+
+### Resale pricing
+
+Every valid resale uses **1.3× the last paid price**, rounded to the nearest sat with halves rounded up. The service fee rounds down. These are consecutive sales of the same plot, in sats:
+
+| Last paid | Buyer pays | Seller receives | Treasury receives |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 13,000 | 12,400 | 600 |
+| 13,000 | 16,900 | 16,120 | 780 |
+| 16,900 | 21,970 | 20,956 | 1,014 |
+| 21,970 | 28,561 | 27,243 | 1,318 |
 
 ```text
-price   = floor((13 * last_paid + 5) / 10)
-service = floor((price - last_paid) / 5)
-seller  = price - service
+price   = floor((13 × last_paid + 5) / 10)
+service = floor((price − last_paid) / 5)
+seller  = price − service
 ```
 
-The service fee is 20% of appreciation, not of the entire purchase. Network fees are separate. No quote is valid beyond Bitcoin's supply less postage. Example sequence `(price, seller, service)`: `(13000,12400,600)`, `(16900,16120,780)`, `(21970,20956,1014)`, `(28561,27243,1318)`.
+Quotes above Bitcoin's total supply minus title postage are rejected.
 
-**Every other spend freezes the title.** That includes a gift, an ordinary marketplace transfer, moving to another address in the same wallet, consolidation, an incorrect fee, a sale without listing, or spending multiple deeds together. The snapshot retains the last recognized owner for audit but grants no active rights, cannot be relisted and cannot be reclaimed. Only a chain reorganization removing that spend can reverse this in v1. Wallets must isolate these outputs. A recovery policy would require a protocol change.
+<details>
+<summary><strong>Strict transfer format and output order</strong></summary>
 
-Bitcoin can move the sat independently of these game rules. The indexer enforces observable outputs, not the parties' identity, private agreements or side payments. It cannot stop control of a key changing hands. Listings and gameplay must consume only live indexed titles, never bare wallet possession.
+Each listing, withdrawal or sale is a separate transaction. Listing does not authorize a future spend. The current holder still signs.
+
+- Input 0 spends the authoritative title outpoint. It has an empty `scriptSig` and a single 64-byte Taproot key-path signature with default sighash. Bitcoin Core validates the spend.
+- Include at least one additional funding input. No other active title may be spent.
+- Output 0 recreates the title. The final output is zero-value `OP_RETURN 04` followed by the four ASCII marker bytes. No other outputs are permitted beyond the sequence below.
+
+| Marker | Outputs in order, before the marker |
+| :--- | :--- |
+| `BL1L` | Same owner's title, optional change |
+| `BL1U` | Same owner's title, optional change |
+| `BL1S` | New owner's title, exact seller proceeds to the previous owner script, exact service fee to the treasury, optional change to the new owner script only |
+
+The indexer checks outputs, not identities, private-key transfers or side payments. These rules govern recognition in Blockline, not Bitcoin consensus.
+
+</details>
+
+### What freezes a deed?
+
+**Keep title UTXOs separate from ordinary wallet funds.** A gift, consolidation, move to another address in the same wallet, ordinary marketplace transfer, bundled sale, unlisted sale or incorrect payout can spend a valid Bitcoin UTXO while permanently invalidating the Blockline title.
+
+A frozen record keeps the last recognized owner for audit only. Clients must check the active indexed title, not just possession of the inscription. There is no reclaim, relisting or recovery transaction in v1. Only a reorg that removes the spend can undo it under these rules.
+
+## Contributing
+
+Start with the [CLI](src/main.rs), [Core reader](src/core.rs), [wire format](src/wire.rs) or [land rules](src/land.rs). Run the [test vectors](src/tests.rs) before submitting a change:
+
+```sh
+cargo test --locked
+```
+
+Found a case where two indexers could disagree? [Open an issue](https://github.com/jerryfane/blockline-indexer/issues/new) with the regtest rules, ordered transactions and expected plot state. For a consensus-rule change, include a valid example and a near miss that must be rejected.
+
+## License
+
+[MIT](LICENSE) © 2026 jerryfane and Blockline contributors.

@@ -3,6 +3,9 @@ name = "blockline-indexer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+description = "Reference indexer for Blockline land deeds on Bitcoin"
+repository = "https://github.com/jerryfane/blockline-indexer"
+license = "MIT"
 publish = false
 
 [dependencies]
