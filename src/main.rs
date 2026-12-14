@@ -16,7 +16,7 @@ use std::{
     path::Path,
 };
 
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer quote PREVIOUS_SATS";
 
 #[derive(Serialize, Deserialize)]
