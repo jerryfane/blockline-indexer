@@ -1,0 +1,15 @@
+[package]
+name = "blockline-indexer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Reference indexer for Blockline land deeds on Bitcoin"
+repository = "https://github.com/jerryfane/blockline-indexer"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bitcoin = { version = "0.32", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

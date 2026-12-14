@@ -1,0 +1,303 @@
+use crate::wire::{self, Action};
+use anyhow::{ensure, Context, Result};
+use bitcoin::{
+    secp256k1::XOnlyPublicKey, Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut,
+    Txid,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+const MAX_SATS: u64 = 21_000_000 * 100_000_000;
+const POSTAGE: u64 = 1_000;
+const MAP: &[u8; 262501] = include_bytes!("../plots.bin");
+
+pub fn buildable(plot: u32) -> bool {
+    plot <= 2_100_000 && MAP[plot as usize / 8] & (1 << (plot % 8)) != 0
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Epoch {
+    pub height: u32,
+    pub mint_sats: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rules {
+    pub network: Network,
+    pub treasury: String,
+    pub epochs: Vec<Epoch>,
+}
+
+impl Rules {
+    pub fn validate(&self) -> Result<ScriptBuf> {
+        let address: Address<_> = self.treasury.parse().context("invalid treasury address")?;
+        let script = address.require_network(self.network)?.script_pubkey();
+        ensure!(taproot(&script), "treasury must be a valid P2TR address");
+        let mut last = 0;
+        for epoch in &self.epochs {
+            ensure!(
+                epoch.height > last,
+                "epoch heights must be positive and strictly increasing"
+            );
+            ensure!(
+                (10_000..MAX_SATS - POSTAGE).contains(&epoch.mint_sats),
+                "mint price outside protocol range"
+            );
+            last = epoch.height;
+        }
+        ensure!(last != 0, "missing price schedule");
+        Ok(script)
+    }
+
+    pub fn price(&self, height: u32) -> Option<u64> {
+        self.epochs
+            .iter()
+            .rev()
+            .find(|e| e.height <= height)
+            .map(|e| e.mint_sats)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct Quote {
+    pub price_sats: u64,
+    pub seller_sats: u64,
+    pub service_sats: u64,
+}
+
+pub fn quote(previous: u64) -> Option<Quote> {
+    let price = previous.checked_mul(13)?.checked_add(5)? / 10;
+    if price > MAX_SATS - POSTAGE {
+        return None;
+    }
+    let fee = (price - previous) / 5;
+    Some(Quote {
+        price_sats: price,
+        seller_sats: price - fee,
+        service_sats: fee,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Title {
+    pub deed: Txid,
+    pub owner: ScriptBuf,
+    pub paid_sats: u64,
+    pub listed: bool,
+    // None means no live rights. Retain the last recognized owner for audit, not authorization.
+    pub anchor: Option<OutPoint>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Claim,
+    List,
+    Unlist,
+    Sale,
+    Freeze,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub height: u32,
+    pub tx_index: u32,
+    pub txid: Txid,
+    pub plot: u32,
+    pub kind: Kind,
+    pub title: Title,
+}
+
+fn taproot(script: &Script) -> bool {
+    script.is_p2tr() && XOnlyPublicKey::from_slice(&script.as_bytes()[2..]).is_ok()
+}
+
+fn pays(out: &TxOut, script: &Script, sats: u64) -> bool {
+    out.value.to_sat() == sats && out.script_pubkey.as_script() == script
+}
+
+pub struct Registry<'a> {
+    rules: &'a Rules,
+    treasury: ScriptBuf,
+    live: HashMap<OutPoint, u32>,
+    pub titles: BTreeMap<u32, Title>,
+}
+
+impl<'a> Registry<'a> {
+    pub fn new(rules: &'a Rules, history: &[Event]) -> Result<Self> {
+        let mut registry = Self {
+            rules,
+            treasury: rules.validate()?,
+            live: HashMap::new(),
+            titles: BTreeMap::new(),
+        };
+        for event in history {
+            registry.apply(event);
+        }
+        Ok(registry)
+    }
+
+    fn apply(&mut self, event: &Event) {
+        if let Some(old) = self.titles.insert(event.plot, event.title.clone()) {
+            if let Some(anchor) = old.anchor {
+                self.live.remove(&anchor);
+            }
+        }
+        if let Some(anchor) = event.title.anchor {
+            self.live.insert(anchor, event.plot);
+        }
+    }
+
+    // Confirmed blocks and the advisory mempool use the same claim predicate.
+    // Resolve a previous output only after checking the cheap syntactic filters.
+    pub fn candidate(
+        &self,
+        height: u32,
+        tx: &Transaction,
+        previous: impl FnOnce(OutPoint) -> Result<TxOut>,
+    ) -> Result<Option<u32>> {
+        let Some(plot) = wire::claim(tx) else {
+            return Ok(None);
+        };
+        let Some(price) = self.rules.price(height) else {
+            return Ok(None);
+        };
+        if plot >= height
+            || !buildable(plot)
+            || self.titles.contains_key(&plot)
+            || self.live.contains_key(&tx.input[0].previous_output)
+            || tx.output.len() != 2
+            || !self.recipient(&tx.output[0])
+            || !pays(&tx.output[1], &self.treasury, price)
+        {
+            return Ok(None);
+        }
+        let prev = previous(tx.input[0].previous_output)?;
+        if !taproot(&prev.script_pubkey) || prev.value.to_sat() < POSTAGE + price {
+            return Ok(None);
+        }
+        Ok(Some(plot))
+    }
+
+    fn recipient(&self, out: &TxOut) -> bool {
+        out.value.to_sat() == POSTAGE
+            && taproot(&out.script_pubkey)
+            && out.script_pubkey != self.treasury
+    }
+
+    fn transition(&self, tx: &Transaction, old: &Title) -> Option<(Kind, Title)> {
+        if Some(tx.input.first()?.previous_output) != old.anchor || tx.input.len() < 2 {
+            return None;
+        }
+        let destination = tx.output.first()?;
+        if !self.recipient(destination) {
+            return None;
+        }
+        let mut next = old.clone();
+        next.anchor = Some(OutPoint::new(tx.compute_txid(), 0));
+        let kind = match wire::action(tx)? {
+            action @ (Action::List | Action::Unlist) => {
+                let list = action == Action::List;
+                if old.listed == list
+                    || destination.script_pubkey != old.owner
+                    || !(2..=3).contains(&tx.output.len())
+                {
+                    return None;
+                }
+                next.listed = list;
+                if list {
+                    Kind::List
+                } else {
+                    Kind::Unlist
+                }
+            }
+            Action::Sell => {
+                let q = quote(old.paid_sats)?;
+                if !old.listed
+                    || destination.script_pubkey == old.owner
+                    || !(4..=5).contains(&tx.output.len())
+                    || !pays(&tx.output[1], &old.owner, q.seller_sats)
+                    || !pays(&tx.output[2], &self.treasury, q.service_sats)
+                    || (tx.output.len() == 5
+                        && tx.output[3].script_pubkey != destination.script_pubkey)
+                {
+                    return None;
+                }
+                next.owner = destination.script_pubkey.clone();
+                next.paid_sats = q.price_sats;
+                next.listed = false;
+                Kind::Sale
+            }
+        };
+        Some((kind, next))
+    }
+
+    pub fn index(
+        &mut self,
+        height: u32,
+        tx_index: u32,
+        tx: &Transaction,
+        previous: impl FnOnce(OutPoint) -> Result<TxOut>,
+        history: &mut Vec<Event>,
+    ) -> Result<()> {
+        let mut spent = tx
+            .input
+            .iter()
+            .filter_map(|input| self.live.get(&input.previous_output).copied());
+        if let Some(first) = spent.next() {
+            let others: Vec<_> = spent.collect();
+            let single = others.is_empty();
+            let txid = tx.compute_txid();
+            for plot in std::iter::once(first).chain(others) {
+                let old = &self.titles[&plot];
+                let valid = if single {
+                    self.transition(tx, old)
+                } else {
+                    None
+                };
+                let (kind, title) = valid.unwrap_or_else(|| {
+                    (
+                        Kind::Freeze,
+                        Title {
+                            anchor: None,
+                            listed: false,
+                            ..old.clone()
+                        },
+                    )
+                });
+                let event = Event {
+                    height,
+                    tx_index,
+                    txid,
+                    plot,
+                    kind,
+                    title,
+                };
+                self.apply(&event);
+                history.push(event);
+            }
+        } else if let Some(plot) = self.candidate(height, tx, previous)? {
+            let txid = tx.compute_txid();
+            let title = Title {
+                deed: txid,
+                owner: tx.output[0].script_pubkey.clone(),
+                paid_sats: self.rules.price(height).unwrap(),
+                listed: false,
+                anchor: Some(OutPoint::new(txid, 0)),
+            };
+            let event = Event {
+                height,
+                tx_index,
+                txid,
+                plot,
+                kind: Kind::Claim,
+                title,
+            };
+            self.apply(&event);
+            history.push(event);
+        }
+        Ok(())
+    }
+}
