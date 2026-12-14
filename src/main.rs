@@ -1,0 +1,236 @@
+mod core;
+mod land;
+mod wire;
+
+use anyhow::{bail, ensure, Context, Result};
+use bitcoin::{blockdata::constants::genesis_block, Address, BlockHash, Txid};
+use core::Core;
+use land::{buildable, quote, Event, Registry, Rules};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{BufReader, BufWriter, Write},
+    path::Path,
+};
+
+const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer quote PREVIOUS_SATS";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u32,
+    rules: Rules,
+    height: u32,
+    tip: BlockHash,
+    // Hashes start at activation. Keep no unrelated transactions.
+    blocks: Vec<BlockHash>,
+    history: Vec<Event>,
+    pending: Option<BTreeMap<u32, Vec<Txid>>>,
+}
+
+impl State {
+    fn load(path: &Path) -> Result<Self> {
+        let state: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        state.rules.validate()?;
+        ensure!(state.version == 1, "unsupported index version");
+        let expected = (state.height + 1).saturating_sub(state.rules.epochs[0].height) as usize;
+        ensure!(
+            state.blocks.len() == expected
+                && state.blocks.last().is_none_or(|hash| *hash == state.tip),
+            "inconsistent checkpoint; rebuild into a new file"
+        );
+        Ok(state)
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{}.tmp", std::process::id()));
+        let mut file = BufWriter::new(File::create_new(&name)?);
+        let result = (|| -> Result<()> {
+            serde_json::to_writer(&mut file, self)?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            fs::rename(&name, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&name);
+        }
+        result
+    }
+
+    fn truncate_fork(&mut self, tip: u32, hash: impl Fn(u32) -> Result<BlockHash>) -> Result<()> {
+        let first = self.rules.epochs[0].height;
+        self.blocks
+            .truncate((tip + 1).saturating_sub(first) as usize);
+        while let Some(last) = self.blocks.last() {
+            if hash(first + self.blocks.len() as u32 - 1)? == *last {
+                break;
+            }
+            self.blocks.pop();
+        }
+        let resume = first + self.blocks.len() as u32;
+        self.history
+            .truncate(self.history.partition_point(|event| event.height < resume));
+        self.pending = None;
+        Ok(())
+    }
+
+    fn sync(&mut self, core: &Core, scan_pool: bool) -> Result<()> {
+        let tip = core.tip()?;
+        let target = core.hash(tip)?;
+        self.truncate_fork(tip, |h| core.hash(h))?;
+        let mut registry = Registry::new(&self.rules, &self.history)?;
+        let start = self.rules.epochs[0].height + self.blocks.len() as u32;
+        for height in start..=tip {
+            let hash = core.hash(height)?;
+            let block = core.block(hash)?;
+            if let Some(last) = self.blocks.last() {
+                ensure!(
+                    *last == block.header.prev_blockhash,
+                    "chain changed at {height}; sync again"
+                );
+            }
+            for (position, tx) in block.txdata.iter().enumerate().skip(1) {
+                registry.index(
+                    height,
+                    position as u32,
+                    tx,
+                    |out| core.previous(out),
+                    &mut self.history,
+                )?;
+            }
+            self.blocks.push(hash);
+        }
+        if scan_pool {
+            let mut candidates: BTreeMap<u32, Vec<Txid>> = BTreeMap::new();
+            for tx in core.mempool()? {
+                if let Some(plot) = registry.candidate(tip + 1, &tx, |out| core.previous(out))? {
+                    candidates.entry(plot).or_default().push(tx.compute_txid());
+                }
+            }
+            for ids in candidates.values_mut() {
+                ids.sort_unstable()
+            }
+            self.pending = Some(candidates);
+        }
+        ensure!(
+            self.blocks.last().is_none_or(|hash| *hash == target) && core.hash(tip)? == target,
+            "chain changed during sync; discard attempt and retry"
+        );
+        self.height = tip;
+        self.tip = target;
+        Ok(())
+    }
+
+    fn plot(&self, plot: u32) -> Result<Value> {
+        let history: Vec<_> = self.history.iter().filter(|e| e.plot == plot).collect();
+        let mut record = json!({"plot":plot,"height":self.height,"tip":self.tip,"network":self.rules.network,"history":history,"mempool_checked":self.pending.is_some()});
+        let status = if plot > self.height {
+            "unformed"
+        } else if !buildable(plot) {
+            "protected"
+        } else if let Some(event) = history.last() {
+            let t = &event.title;
+            record["deed"] = json!(format!("{}i0", t.deed));
+            record["paid_sats"] = json!(t.paid_sats);
+            record["anchor"] = json!(t.anchor);
+            if t.anchor.is_none() {
+                "frozen"
+            } else {
+                record["owner"] =
+                    json!(Address::from_script(&t.owner, self.rules.network)?.to_string());
+                record["next_sale"] = json!(quote(t.paid_sats));
+                if t.listed {
+                    "listed"
+                } else {
+                    "owned"
+                }
+            }
+        } else if let Some(price) = self.rules.price(self.height + 1) {
+            record["mint_sats"] = json!(price);
+            if let Some(ids) = self.pending.as_ref().and_then(|pool| pool.get(&plot)) {
+                record["candidates"] = json!(ids);
+                "pending"
+            } else if self.pending.is_some() {
+                "available"
+            } else {
+                "unclaimed"
+            }
+        } else {
+            "inactive"
+        };
+        record["status"] = json!(status);
+        Ok(record)
+    }
+}
+
+fn run(args: &[String]) -> Result<Value> {
+    match args {
+        [cmd, amount] if cmd == "quote" => {
+            let previous = amount.parse()?;
+            ensure!(previous >= 10_000, "price below minimum mint");
+            Ok(json!(quote(previous).context("no representable sale")?))
+        }
+        [cmd, path, plot] if cmd == "plot" => State::load(Path::new(path))?.plot(plot.parse()?),
+        [cmd, config, path, rest @ ..] if cmd == "sync" => {
+            let scan_pool = rest.first().is_some_and(|s| s == "--mempool");
+            let options = &rest[usize::from(scan_pool)..];
+            let flags = match options {
+                [] => vec![],
+                [dash, opts @ ..] if dash == "--" => opts.to_vec(),
+                _ => bail!(USAGE),
+            };
+            let core = Core::new(
+                env::var_os("BITCOIN_CLI")
+                    .unwrap_or_else(|| "bitcoin-cli".into())
+                    .into(),
+                flags,
+            )?;
+            let rules: Rules = serde_json::from_reader(File::open(config)?)?;
+            rules.validate()?;
+            let genesis = core.hash(0)?;
+            ensure!(
+                genesis == genesis_block(rules.network).block_hash(),
+                "node is on a different network"
+            );
+            let path = Path::new(path);
+            let mut state = if path.try_exists()? {
+                let saved = State::load(path)?;
+                ensure!(
+                    saved.rules == rules,
+                    "different protocol settings; rebuild in a separate state file"
+                );
+                saved
+            } else {
+                State {
+                    version: 1,
+                    rules,
+                    height: 0,
+                    tip: genesis,
+                    blocks: vec![],
+                    history: vec![],
+                    pending: None,
+                }
+            };
+            state.sync(&core, scan_pool)?;
+            state.write(path)?;
+            Ok(
+                json!({"tip":state.tip,"height":state.height,"events":state.history.len(),"pending_plots":state.pending.as_ref().map(BTreeMap::len)}),
+            )
+        }
+        _ => bail!(USAGE),
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    println!("{}", serde_json::to_string_pretty(&run(&args)?)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,284 @@
+use super::*;
+use crate::land::{Epoch, Kind, Quote};
+use bitcoin::{
+    absolute::LockTime,
+    hashes::Hash,
+    secp256k1::{PublicKey, Secp256k1, SecretKey},
+    transaction::Version,
+    Amount, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Witness,
+};
+
+fn owner(n: u8) -> Address {
+    let secp = Secp256k1::new();
+    let key = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[n; 32]).unwrap());
+    Address::p2tr(&secp, key.x_only_public_key().0, None, Network::Regtest)
+}
+fn rules() -> Rules {
+    Rules {
+        network: Network::Regtest,
+        treasury: owner(3).to_string(),
+        epochs: vec![
+            Epoch {
+                height: 105,
+                mint_sats: 10_000,
+            },
+            Epoch {
+                height: 110,
+                mint_sats: 20_000,
+            },
+        ],
+    }
+}
+fn out(n: u8, sats: u64) -> TxOut {
+    TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey: owner(n).script_pubkey(),
+    }
+}
+fn input(point: OutPoint, witness: Witness) -> TxIn {
+    TxIn {
+        previous_output: point,
+        witness,
+        ..Default::default()
+    }
+}
+fn claim(plot: u32, buyer: u8) -> Transaction {
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![input(
+            OutPoint::new(Txid::from_byte_array([buyer; 32]), 0),
+            wire::claim_witness(plot),
+        )],
+        output: vec![out(buyer, 1000), out(3, 10_000)],
+    }
+}
+fn action(anchor: OutPoint, code: u8, mut output: Vec<TxOut>) -> Transaction {
+    output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 4, b'B', b'L', b'1', code]),
+    });
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            input(anchor, Witness::from_slice(&[[4; 64]])),
+            input(
+                OutPoint::new(Txid::from_byte_array([5; 32]), 0),
+                Witness::new(),
+            ),
+        ],
+        output,
+    }
+}
+fn apply(registry: &mut Registry, log: &mut Vec<Event>, tx: &Transaction) {
+    registry
+        .index(105, log.len() as u32 + 1, tx, |_| Ok(out(7, 12_000)), log)
+        .unwrap();
+}
+fn anchor(registry: &Registry) -> OutPoint {
+    registry.titles[&104].anchor.unwrap()
+}
+
+#[test]
+fn first_valid_reveal_wins_even_with_competing_candidates() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    for plot in [0, 4, 14, 41, 162, 576, 755, 1019, 210000, 842105, 2_100_001] {
+        assert!(!buildable(plot), "{plot}")
+    }
+    let first = claim(104, 1);
+    let second = claim(104, 2);
+    for tx in [&second, &first] {
+        assert_eq!(
+            r.candidate(105, tx, |_| Ok(out(7, 12_000))).unwrap(),
+            Some(104)
+        )
+    }
+    let mut invalid = first.clone();
+    invalid.output[1].value = Amount::from_sat(9999);
+    for tx in [invalid, claim(0, 1), claim(105, 1), claim(104, 3)] {
+        apply(&mut r, &mut log, &tx)
+    }
+    assert!(r.titles.is_empty());
+    apply(&mut r, &mut log, &first);
+    apply(&mut r, &mut log, &second);
+    assert_eq!(r.titles[&104].deed, first.compute_txid());
+    assert!(!r.titles[&104].listed);
+    assert_eq!(
+        r.candidate(105, &second, |_| panic!("claimed")).unwrap(),
+        None
+    );
+    let mut alternate = Registry::new(&rules, &[]).unwrap();
+    apply(&mut alternate, &mut vec![], &second);
+    apply(&mut alternate, &mut vec![], &first);
+    assert_eq!(alternate.titles[&104].owner, owner(2).script_pubkey());
+}
+
+#[test]
+fn historical_price_changes_at_boundary_and_prevout_must_be_taproot() {
+    let rules = rules();
+    let r = Registry::new(&rules, &[]).unwrap();
+    let mut tx = claim(104, 1);
+    assert_eq!(
+        r.candidate(109, &tx, |_| Ok(out(7, 25000))).unwrap(),
+        Some(104)
+    );
+    assert_eq!(r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(), None);
+    tx.output[1] = out(3, 20000);
+    assert_eq!(
+        r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(),
+        Some(104)
+    );
+    assert_eq!(
+        r.candidate(110, &tx, |_| Ok(TxOut {
+            value: Amount::from_sat(25000),
+            script_pubkey: ScriptBuf::new()
+        }))
+        .unwrap(),
+        None
+    );
+    assert!(r
+        .candidate(110, &tx, |_| bail!("node unavailable"))
+        .is_err());
+    tx.output[1] = out(2, 20000);
+    assert_eq!(r.candidate(110, &tx, |_| Ok(out(7, 25000))).unwrap(), None);
+}
+
+#[test]
+fn listing_is_opt_in_and_each_sale_resets_it() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    let tx = claim(104, 1);
+    apply(&mut r, &mut log, &tx);
+    for code in *b"LU" {
+        let t = action(anchor(&r), code, vec![out(1, 1000)]);
+        apply(&mut r, &mut log, &t);
+        assert_eq!(r.titles[&104].listed, code == b'L');
+    }
+    let mut price = 10000;
+    for i in 0..24 {
+        let seller = 1 + i % 2;
+        let buyer = 3 - seller;
+        let listing = action(anchor(&r), b'L', vec![out(seller, 1000)]);
+        apply(&mut r, &mut log, &listing);
+        let next = (price * 13 + 5) / 10;
+        let fee = (next - price) / 5;
+        let sale = action(
+            anchor(&r),
+            b'S',
+            vec![
+                out(buyer, 1000),
+                out(seller, next - fee),
+                out(3, fee),
+                out(buyer, 3000),
+            ],
+        );
+        apply(&mut r, &mut log, &sale);
+        let title = &r.titles[&104];
+        assert_eq!(title.paid_sats, next);
+        assert_eq!(title.owner, owner(buyer).script_pubkey());
+        assert!(!title.listed);
+        assert_eq!(title.deed, tx.compute_txid());
+        price = next;
+    }
+    assert_eq!(price, 5427936);
+    assert_eq!(
+        quote(21970),
+        Some(Quote {
+            price_sats: 28561,
+            seller_sats: 27243,
+            service_sats: 1318
+        })
+    );
+    assert!(quote(u64::MAX).is_none());
+}
+
+#[test]
+fn invalid_spends_never_transfer_rights_or_reopen_claims() {
+    let rules = rules();
+    for case in 0..11 {
+        let mut r = Registry::new(&rules, &[]).unwrap();
+        let mut log = vec![];
+        apply(&mut r, &mut log, &claim(104, 1));
+        if case != 0 {
+            let list = action(anchor(&r), b'L', vec![out(1, 1000)]);
+            apply(&mut r, &mut log, &list);
+        }
+        let mut sale = action(
+            anchor(&r),
+            b'S',
+            vec![out(2, 1000), out(1, 12400), out(3, 600)],
+        );
+        match case {
+            0 => {}
+            1 => sale.output[2] = out(3, 599),
+            2 => sale.output[2] = out(2, 600),
+            3 => sale.output[1] = out(1, 12401),
+            4 => sale.output[1] = out(2, 12400),
+            5 => sale.output.truncate(1),
+            6 => sale.input.swap(0, 1),
+            7 => sale.output[0] = out(1, 1000),
+            8 => sale.output[0] = out(2, 999),
+            9 => sale.output.insert(3, out(1, 500)),
+            _ => sale.output[2] = out(3, 601),
+        }
+        apply(&mut r, &mut log, &sale);
+        apply(&mut r, &mut log, &claim(104, 2));
+        let title = &r.titles[&104];
+        assert_eq!(title.anchor, None, "{case}");
+        assert_eq!(title.owner, owner(1).script_pubkey());
+        assert!(!title.listed);
+        assert_eq!(title.paid_sats, 10000);
+        assert_eq!(log.last().unwrap().kind, Kind::Freeze);
+    }
+}
+
+#[test]
+fn reorg_restores_listing_and_discards_pending_view() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut history = vec![];
+    apply(&mut r, &mut history, &claim(104, 1));
+    let listing = action(anchor(&r), b'L', vec![out(1, 1000)]);
+    apply(&mut r, &mut history, &listing);
+    let sale = action(
+        anchor(&r),
+        b'S',
+        vec![out(2, 1000), out(1, 12400), out(3, 600)],
+    );
+    r.index(106, 1, &sale, |_| unreachable!(), &mut history)
+        .unwrap();
+    let a = BlockHash::from_byte_array([1; 32]);
+    let b = BlockHash::from_byte_array([2; 32]);
+    let mut state = State {
+        version: 1,
+        rules,
+        height: 106,
+        tip: b,
+        blocks: vec![a, b],
+        history,
+        pending: Some(BTreeMap::new()),
+    };
+    assert_eq!(state.plot(104).unwrap()["owner"], owner(2).to_string());
+    state
+        .truncate_fork(106, |h| {
+            Ok(if h == 105 {
+                a
+            } else {
+                BlockHash::from_byte_array([3; 32])
+            })
+        })
+        .unwrap();
+    assert_eq!(state.plot(104).unwrap()["status"], "listed");
+    assert_eq!(state.plot(104).unwrap()["owner"], owner(1).to_string());
+    assert!(state.pending.is_none());
+    state.truncate_fork(104, |_| unreachable!()).unwrap();
+    assert_eq!(state.plot(104).unwrap()["status"], "unclaimed");
+    state.pending = Some(BTreeMap::from([(104, vec![sale.compute_txid()])]));
+    assert_eq!(state.plot(104).unwrap()["status"], "pending");
+    state.pending = Some(BTreeMap::new());
+    assert_eq!(state.plot(104).unwrap()["status"], "available");
+}
