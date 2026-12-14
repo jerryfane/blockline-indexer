@@ -35,7 +35,7 @@ impl State {
     fn load(path: &Path) -> Result<Self> {
         let state: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         state.rules.validate()?;
-        ensure!(state.version == 1, "unsupported index version");
+        ensure!(state.version == 2, "unsupported index version");
         let expected = (state.height + 1).saturating_sub(state.rules.epochs[0].height) as usize;
         ensure!(
             state.blocks.len() == expected
@@ -150,8 +150,11 @@ impl State {
                     "owned"
                 }
             }
-        } else if let Some(price) = self.rules.price(self.height + 1) {
-            record["mint_sats"] = json!(price);
+        } else if let Some(epoch) = self.rules.epoch(self.height + 1) {
+            record["mint_sats"] = json!(epoch.mint_sats);
+            record["service_sats"] = json!(epoch.service_sats());
+            record["postage_sats"] = json!(land::POSTAGE);
+            record["btc_usd"] = json!(epoch.btc_usd);
             if let Some(ids) = self.pending.as_ref().and_then(|pool| pool.get(&plot)) {
                 record["candidates"] = json!(ids);
                 "pending"
@@ -207,7 +210,7 @@ fn run(args: &[String]) -> Result<Value> {
                 saved
             } else {
                 State {
-                    version: 1,
+                    version: 2,
                     rules,
                     height: 0,
                     tip: genesis,
@@ -219,7 +222,7 @@ fn run(args: &[String]) -> Result<Value> {
             state.sync(&core, scan_pool)?;
             state.write(path)?;
             Ok(
-                json!({"tip":state.tip,"height":state.height,"events":state.history.len(),"pending_plots":state.pending.as_ref().map(BTreeMap::len)}),
+                json!({"tip":state.tip,"height":state.height,"events":state.history.len(),"postage_sats":land::POSTAGE,"service_sats":state.rules.epoch(state.height + 1).map(land::Epoch::service_sats),"pending_plots":state.pending.as_ref().map(BTreeMap::len)}),
             )
         }
         _ => bail!(USAGE),

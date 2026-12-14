@@ -27,7 +27,7 @@ Anyone with the same rules and Bitcoin blocks can reconstruct the registry. No p
 Try a resale quote with **Rust 1.85+**. No node or wallet needed.
 
 ```sh
-git clone --branch protocol-v1 https://github.com/jerryfane/blockline-indexer.git
+git clone https://github.com/jerryfane/blockline-indexer.git
 cd blockline-indexer
 cargo run --locked -- quote 10000
 ```
@@ -45,7 +45,7 @@ This example uses a loaded regtest wallet to generate a test treasury address. *
 ```sh
 mkdir -p ../blockline-data
 address=$(bitcoin-cli -regtest getnewaddress '' bech32m)
-printf '{"network":"regtest","treasury":"%s","epochs":[{"height":105,"mint_sats":10000}]}\n' \
+printf '{"network":"regtest","treasury":"%s","epochs":[{"height":105,"mint_sats":10000,"btc_usd":46631}]}\n' \
   "$address" > ../blockline-data/rules.json
 ```
 
@@ -100,19 +100,18 @@ blockline-indexer quote LAST_PAID_SATS
 
 ### Map and registry identity
 
-Plot `h` is keyed by **height**, not block hash. The [v21 survey](plots.bin) fixes **1,240,819 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, home and reserved corridors such as #842105 stay public.
+Plot `h` is keyed by **height**, not block hash. The [v22 survey](plots.bin) fixes **1,020,421 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Prices are in sats; there is no live exchange-rate feed or asset-inscription fee in the land rules.
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 2); this survey and postage are incompatible with the earlier rehearsal.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
 
-[`plots.bin`](plots.bin) is normative. Read byte `h / 8`, bit `h % 8`, least significant bit first. A set bit means buildable. The frozen v21 survey used `landSurvey(blockline.scene.walk).reason(h)` with the frontier at 2,100,000, no live updates and no edits. An empty reason meant buildable.
+[`plots.bin`](plots.bin) is normative. Read byte `h / 8`, bit `h % 8`, least significant bit first. A set bit means buildable. The frozen v22 survey used `landSurvey(blockline.scene.walk).reason(h)` with the frontier at 2,100,000, no live updates and no edits. An empty reason meant buildable.
 
 ```text
-SHA-256  2b4af62a076dd28d5c565927a1368573a911bcf53aa5f16a7192ea5d3b18d515
+SHA-256  9a2606aaa470536b34b0e5e42ffb7536f4687ecb454414f8051c4430e7c2f987
 ```
-
 Epoch heights must be positive and strictly increasing. Use the last epoch whose height is at or below the containing block. The minimum mint is 10,000 sats. A claim in block `H` must refer to a plot `h < H`.
 
 </details>
@@ -145,10 +144,10 @@ There are exactly two outputs, in order:
 
 | Index | Destination | Value |
 | ---: | :--- | ---: |
-| 0 | Owner's P2TR title | 1,000 sats |
-| 1 | Treasury P2TR | Full epoch mint price |
+| 0 | Owner's P2TR title | 546 sats |
+| 1 | Treasury P2TR | Epoch mint price + $2 service fee |
 
-Fund the commit for postage, mint and network fee. There is no reveal change output. Every live title is output 0 with exactly 1,000 sats, at a P2TR script distinct from the treasury. The script identifies the owner. The inscribed sat stays at offset zero.
+At the example $46,631/BTC rate, a 10,000 sat plot pays 14,289 sats to the treasury. Fund the commit for postage, mint, service and network fees. There is no reveal change output. Every live title is output 0 with exactly 546 sats, at a P2TR script distinct from the treasury. The script identifies the owner. The inscribed sat stays at offset zero.
 
 </details>
 

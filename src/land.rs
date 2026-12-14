@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 const MAX_SATS: u64 = 21_000_000 * 100_000_000;
-const POSTAGE: u64 = 1_000;
+pub const POSTAGE: u64 = 546;
 const MAP: &[u8; 262501] = include_bytes!("../plots.bin");
 
 pub fn buildable(plot: u32) -> bool {
@@ -20,6 +20,15 @@ pub fn buildable(plot: u32) -> bool {
 pub struct Epoch {
     pub height: u32,
     pub mint_sats: u64,
+    pub btc_usd: u32,
+}
+
+impl Epoch {
+    // Round $2 to the nearest sat using the agreed historical exchange rate.
+    pub fn service_sats(&self) -> u64 {
+        let rate = u64::from(self.btc_usd);
+        (200_000_000 + rate / 2) / rate
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -42,7 +51,11 @@ impl Rules {
                 "epoch heights must be positive and strictly increasing"
             );
             ensure!(
-                (10_000..MAX_SATS - POSTAGE).contains(&epoch.mint_sats),
+                (1..=400_000_000).contains(&epoch.btc_usd),
+                "invalid BTC/USD rate"
+            );
+            ensure!(
+                (10_000..MAX_SATS - POSTAGE - epoch.service_sats()).contains(&epoch.mint_sats),
                 "mint price outside protocol range"
             );
             last = epoch.height;
@@ -51,12 +64,8 @@ impl Rules {
         Ok(script)
     }
 
-    pub fn price(&self, height: u32) -> Option<u64> {
-        self.epochs
-            .iter()
-            .rev()
-            .find(|e| e.height <= height)
-            .map(|e| e.mint_sats)
+    pub fn epoch(&self, height: u32) -> Option<&Epoch> {
+        self.epochs.iter().rev().find(|e| e.height <= height)
     }
 }
 
@@ -161,7 +170,7 @@ impl<'a> Registry<'a> {
         let Some(plot) = wire::claim(tx) else {
             return Ok(None);
         };
-        let Some(price) = self.rules.price(height) else {
+        let Some(epoch) = self.rules.epoch(height) else {
             return Ok(None);
         };
         if plot >= height
@@ -170,12 +179,18 @@ impl<'a> Registry<'a> {
             || self.live.contains_key(&tx.input[0].previous_output)
             || tx.output.len() != 2
             || !self.recipient(&tx.output[0])
-            || !pays(&tx.output[1], &self.treasury, price)
+            || !pays(
+                &tx.output[1],
+                &self.treasury,
+                epoch.mint_sats + epoch.service_sats(),
+            )
         {
             return Ok(None);
         }
         let prev = previous(tx.input[0].previous_output)?;
-        if !taproot(&prev.script_pubkey) || prev.value.to_sat() < POSTAGE + price {
+        if !taproot(&prev.script_pubkey)
+            || prev.value.to_sat() < POSTAGE + epoch.mint_sats + epoch.service_sats()
+        {
             return Ok(None);
         }
         Ok(Some(plot))
@@ -283,7 +298,7 @@ impl<'a> Registry<'a> {
             let title = Title {
                 deed: txid,
                 owner: tx.output[0].script_pubkey.clone(),
-                paid_sats: self.rules.price(height).unwrap(),
+                paid_sats: self.rules.epoch(height).unwrap().mint_sats,
                 listed: false,
                 anchor: Some(OutPoint::new(txid, 0)),
             };
