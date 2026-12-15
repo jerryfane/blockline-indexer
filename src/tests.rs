@@ -288,6 +288,120 @@ fn invalid_spends_never_transfer_rights_or_reopen_claims() {
     }
 }
 
+fn reveal(owner_id: u8, plots: &[u32], sequence: u32) -> Transaction {
+    let output = out(owner_id, 546);
+    let mut tx = claim(104, owner_id);
+    tx.output = vec![output];
+    tx.input[0].previous_output.vout = sequence;
+    let body = json!({
+        "p":"blockline", "v":1, "op":"build", "source":null,
+        "estate":{"v":1,"h":plots[0],"name":"Orchard","models":[],"items":[],
+                  "plots":plots.iter().map(|p|json!([p,[]])).collect::<Vec<_>>()}
+    })
+    .to_string();
+    let w = &tx.input[0].witness;
+    let prefix = w.nth(1).unwrap();
+    let mut script = prefix[..prefix.iter().position(|&b| b == b'{').unwrap() - 1].to_vec();
+    script[1..33].copy_from_slice(&tx.output[0].script_pubkey.as_bytes()[2..]);
+    script.extend([0x4c, body.len() as u8]);
+    script.extend(body.bytes());
+    script.push(0x68);
+    tx.input[0].witness = Witness::from_slice(&[w.nth(0).unwrap(), &script, w.nth(2).unwrap()]);
+    tx
+}
+
+#[test]
+fn joined_build_requires_every_deed_and_never_revives_after_a_sale() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    apply(&mut r, &mut log, &claim(104, 1));
+    let mut second = claim(8, 1);
+    second.input[0].previous_output.vout = 2;
+    apply(&mut r, &mut log, &second);
+    apply(&mut r, &mut log, &claim(9, 2));
+    let first = reveal(1, &[104], 5);
+    apply(&mut r, &mut log, &first);
+    let joined = reveal(1, &[8, 104], 6);
+    apply(&mut r, &mut log, &joined);
+    let count = log.len();
+    for bad in [
+        reveal(2, &[8, 104], 7),
+        reveal(1, &[8, 9], 8),
+        reveal(1, &[8, 8], 9),
+        reveal(1, &[8, 17], 10),
+    ] {
+        apply(&mut r, &mut log, &bad);
+    }
+    assert_eq!(log.len(), count);
+    assert_eq!(anchor(&r).txid, claim(104, 1).compute_txid());
+    let a = BlockHash::from_byte_array([1; 32]);
+    let b = BlockHash::from_byte_array([2; 32]);
+    let mut state = State {
+        version: STATE_VERSION,
+        rules: rules.clone(),
+        height: 106,
+        tip: b,
+        blocks: vec![a, b],
+        history: log,
+        pending: None,
+    };
+    let id = format!("{}i0", joined.compute_txid());
+    for h in [8, 104] {
+        assert_eq!(state.plot(h).unwrap()["build"], id);
+    }
+    let list = action(anchor(&r), b'L', vec![out(1, 546)]);
+    apply(&mut r, &mut state.history, &list);
+    assert_eq!(state.plot(8).unwrap()["build"], id);
+    let sale = action(
+        anchor(&r),
+        b'S',
+        vec![out(2, 546), out(1, 12400), out(3, 600)],
+    );
+    r.index(106, 1, &sale, |_| unreachable!(), &mut state.history)
+        .unwrap();
+    r.index(
+        106,
+        2,
+        &reveal(1, &[104], 11),
+        |_| Ok(out(5, 800)),
+        &mut state.history,
+    )
+    .unwrap();
+    for h in [8, 104] {
+        assert!(state.plot(h).unwrap()["build"].is_null());
+    }
+    state.truncate_fork(105, |_| Ok(a)).unwrap();
+    assert_eq!(state.plot(8).unwrap()["build"], id);
+    let mut rebuilt = Registry::new(&rules, &state.history).unwrap();
+    let invalid = action(anchor(&rebuilt), b'X', vec![out(1, 546)]);
+    apply(&mut rebuilt, &mut state.history, &invalid);
+    assert!(state.plot(8).unwrap()["build"].is_null());
+}
+
+#[test]
+fn build_reveals_reject_damaged_envelopes_and_wrong_signers() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    apply(&mut r, &mut log, &claim(104, 1));
+    let mut seed = 0xdecadeu32;
+    for i in 1..=240 {
+        let mut tx = reveal(1, &[104], i);
+        apply(&mut r, &mut log, &tx);
+        assert_eq!(log.last().unwrap().txid, tx.compute_txid());
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let w = &tx.input[0].witness;
+        let mut script = w.nth(1).unwrap().to_vec();
+        let k = seed as usize % 61;
+        script[k] ^= 1;
+        tx.input[0].witness = Witness::from_slice(&[w.nth(0).unwrap(), &script, w.nth(2).unwrap()]);
+        let before = log.len();
+        apply(&mut r, &mut log, &tx);
+        assert_eq!(log.len(), before, "mutated byte {k}");
+    }
+}
+
 #[test]
 fn reorg_restores_listing_and_discards_pending_view() {
     let rules = rules();

@@ -16,8 +16,8 @@ use std::{
     path::Path,
 };
 
-const STATE_VERSION: u32 = 4;
-const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer quote PREVIOUS_SATS";
+const STATE_VERSION: u32 = 5;
+const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer world STATE.json\nblockline-indexer quote PREVIOUS_SATS";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +38,7 @@ impl State {
         state.rules.validate()?;
         ensure!(
             state.version == STATE_VERSION,
-            "survey changed; rebuild into a new file"
+            "registry version changed; rebuild into a new file"
         );
         let expected = (state.height + 1).saturating_sub(state.rules.epochs[0].height) as usize;
         ensure!(
@@ -130,8 +130,67 @@ impl State {
         Ok(())
     }
 
+    fn displays(&self) -> BTreeMap<u32, &Event> {
+        use land::Kind;
+        let mut active: BTreeMap<u32, &Event> = BTreeMap::new();
+        // Replacement and revocation are atomic across every joined plot.
+        // Never uncover a superseded build when a later estate is split.
+        for event in &self.history {
+            if matches!(event.kind, Kind::List | Kind::Unlist | Kind::Claim) {
+                continue;
+            }
+            let plots = event
+                .build
+                .as_ref()
+                .map_or_else(|| std::slice::from_ref(&event.plot), |b| b.plots.as_slice());
+            for h in plots {
+                if let Some(old) = active.get(h).copied() {
+                    for k in &old.build.as_ref().unwrap().plots {
+                        active.remove(k);
+                    }
+                }
+            }
+            if event.kind == Kind::Build {
+                for &h in plots {
+                    active.insert(h, event);
+                }
+            }
+        }
+        active
+    }
+
+    fn world(&self) -> Result<Value> {
+        let registry = Registry::new(&self.rules, &self.history)?;
+        let mut builds = Vec::new();
+        for (h, event) in self.displays() {
+            if event.plot != h {
+                continue;
+            }
+            let build = event.build.as_ref().context("missing indexed build")?;
+            let deeds: Vec<_> = build
+                .plots
+                .iter()
+                .map(|&plot| (plot, format!("{}i0", registry.titles[&plot].deed)))
+                .collect();
+            builds.push(json!({
+                "id":format!("{}i0",event.txid),"height":event.height,
+                "position":event.tx_index,"deeds":deeds,"body":build.body,
+                "owner":Address::from_script(&event.title.owner,self.rules.network)?.to_string()
+            }));
+        }
+        Ok(json!({
+            "protocol":"blockline-world/1","network":self.rules.network,
+            "height":self.height,"tip":self.tip,"treasury":self.rules.treasury,
+            "claimed":registry.titles.keys().collect::<Vec<_>>(),"builds":builds
+        }))
+    }
+
     fn plot(&self, plot: u32) -> Result<Value> {
-        let history: Vec<_> = self.history.iter().filter(|e| e.plot == plot).collect();
+        let history: Vec<_> = self
+            .history
+            .iter()
+            .filter(|e| e.plot == plot && e.build.is_none())
+            .collect();
         let mut record = json!({"plot":plot,"height":self.height,"tip":self.tip,"network":self.rules.network,"history":history,"mempool_checked":self.pending.is_some()});
         let status = if plot > self.height {
             "unformed"
@@ -170,6 +229,9 @@ impl State {
         } else {
             "inactive"
         };
+        if let Some(event) = self.displays().get(&plot) {
+            record["build"] = json!(format!("{}i0", event.txid));
+        }
         record["status"] = json!(status);
         Ok(record)
     }
@@ -182,6 +244,7 @@ fn run(args: &[String]) -> Result<Value> {
             ensure!(previous >= 10_000, "price below minimum mint");
             Ok(json!(quote(previous).context("no representable sale")?))
         }
+        [cmd, path] if cmd == "world" => State::load(Path::new(path))?.world(),
         [cmd, path, plot] if cmd == "plot" => State::load(Path::new(path))?.plot(plot.parse()?),
         [cmd, config, path, rest @ ..] if cmd == "sync" => {
             let scan_pool = rest.first().is_some_and(|s| s == "--mempool");

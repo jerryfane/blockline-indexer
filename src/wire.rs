@@ -78,6 +78,63 @@ pub fn claim(tx: &Transaction) -> Option<u32> {
     parse_claim_script(script)
 }
 
+// A second inscription on a separate commit. The first CHECKSIG must be
+// executed with the deed's *output* key, not the commit's internal key.
+pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
+    let [input] = tx.input.as_slice() else {
+        return None;
+    };
+    let w = &input.witness;
+    if !input.script_sig.is_empty()
+        || w.len() != 3
+        || w.nth(0)?.len() != SCHNORR_DEFAULT_SIG_LEN
+        || !matches!(w.nth(2)?, [0xc0 | 0xc1, tail @ ..] if tail.len() == 32)
+    {
+        return None;
+    }
+    let script = w.nth(1)?;
+    let [PUSH_32, rest @ ..] = script else {
+        return None;
+    };
+    let (key, rest) = rest.split_at_checked(32)?;
+    if tx.output.len() != 1
+        || tx.output[0].value.to_sat() != crate::land::POSTAGE
+        || !tx.output[0].script_pubkey.is_p2tr()
+        || &tx.output[0].script_pubkey.as_bytes()[2..] != key
+    {
+        return None;
+    }
+    let mut pushes = rest
+        .strip_prefix(ENVELOPE_HEADER_AFTER_PUBKEY)?
+        .strip_suffix(&[OP_ENDIF])?;
+    const MAX: usize = 48 * 1024 + 256;
+    if pushes.len() > MAX + MAX.div_ceil(520) * 3 {
+        return None;
+    }
+    let mut body = Vec::with_capacity(pushes.len());
+    while !pushes.is_empty() {
+        let (size, bytes) = match pushes {
+            [n @ 1..=75, bytes @ ..] => (*n as usize, bytes),
+            [0x4c, n @ 76..=255, bytes @ ..] => (*n as usize, bytes),
+            [0x4d, a, b, bytes @ ..] => {
+                let size = u16::from_le_bytes([*a, *b]) as usize;
+                if !(256..=520).contains(&size) {
+                    return None;
+                }
+                (size, bytes)
+            }
+            _ => return None,
+        };
+        let (chunk, tail) = bytes.split_at_checked(size)?;
+        if (!tail.is_empty() && size != 520) || body.len() + size > MAX {
+            return None;
+        }
+        body.extend_from_slice(chunk);
+        pushes = tail;
+    }
+    crate::land::Build::parse(body)
+}
+
 pub fn action(tx: &Transaction) -> Option<Action> {
     let input = tx.input.first()?;
     if !input.script_sig.is_empty() || input.witness.len() != 1 {
