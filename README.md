@@ -20,7 +20,7 @@ A Bitcoin block height is a place on the Blockline map. A player can claim a bui
 Anyone with the same rules and Bitcoin blocks can reconstruct the registry. No publisher database, privileged minter or `ord` index required. The CLI reads transactions; it never signs or broadcasts them.
 
 > [!WARNING]
-> **Experimental · regtest only.** There is no live deployment or official treasury. The world demo simulates ownership. Don't use real funds: a losing claim can still pay, and an ordinary wallet transfer can permanently freeze a deed.
+> **Experimental · regtest only.** There is no live deployment or official treasury. The public preview mixes a labeled regtest snapshot with separate local simulations. Don't use real funds: a losing claim can still pay, and an ordinary wallet transfer can permanently freeze a deed.
 
 ## Quickstart
 
@@ -76,6 +76,7 @@ cargo build --locked
 ```text
 blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]
 blockline-indexer plot STATE.json HEIGHT
+blockline-indexer world STATE.json
 blockline-indexer quote LAST_PAID_SATS
 ```
 
@@ -102,7 +103,7 @@ blockline-indexer quote LAST_PAID_SATS
 
 Plot `h` is keyed by **height**, not block hash. The [v24 survey](plots.bin) fixes **1,188,112 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 4); this survey and postage are incompatible with the earlier rehearsal.
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 5); this survey and postage are incompatible with the earlier rehearsal.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
@@ -115,6 +116,23 @@ SHA-256  a0263b0ddafa81befca12b7fa8f4301205c708f0e383d21e9eb2c3522813440d
 Epoch heights must be positive and strictly increasing. Use the last epoch whose height is at or below the containing block. The minimum mint is 10,000 sats. A claim in block `H` must refer to a plot `h < H`.
 
 </details>
+
+### Deed-backed builds
+
+`blockline-indexer world STATE.json` exports the current `blockline-world/1` JSON view. It contains the network, treasury, tip, claimed plots (including frozen titles), and one entry per active estate with its original JSON body, build ID, owner address, block position and plot/deed pairs. `plot` also returns `build` when active. Only serve exports from a successful sync of a trusted node. The export is not a cryptographic proof.
+
+A build is a **separate inscription**, never a spend of a deed. On this test network a qualifying reveal uses the claim tapscript below, but:
+
+- Use the **current P2TR output key** of every covered title for `OP_CHECKSIG`. The reveal spends its own P2TR commit and pays exactly one 546-sat output to that same key. Bitcoin Core validates the signature. Merely sending a copy to the owner's address, signing with an inscription service's key or holding a personal blueprint does not qualify.
+- The UTF-8 body is a Blockline v1 build, at most 49,408 bytes. Split into 520-byte pushes and one final 1–520-byte push, using the shortest length encoding (direct, PUSHDATA1, PUSHDATA2). Example:
+
+```json
+{"p":"blockline","op":"build","v":1,"source":null,"estate":{"v":1,"h":8,"name":"Garden","plots":[[8,[]],[9,[]]],"items":[["lamp",0,0,1,0,0]],"models":[]}}
+```
+
+Plots must be unique, sorted and include `h` (1–32 plots, at most 256 items and 16 models). A different owner on plot 9 invalidates this entire reveal. The indexer checks authorization and structure, not game geometry: clients independently check adjacency, protected sites, models, clearances and entry paths before rendering. An incompatible estate stays blank, not replaced by a guest build.
+
+The last qualifying reveal in block/transaction order replaces any intersecting estate in full. Listing keeps it visible. Sale or freeze of **any** covered plot removes it from the world, without deleting the inscription or resurrecting older editions. The buyer can publish a fresh layout. Reorgs replay the surviving history. Rebuild pre-v5 snapshots before use; they never recorded build reveals.
 
 ### Claim priority
 

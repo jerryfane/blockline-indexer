@@ -107,6 +107,7 @@ pub enum Kind {
     Unlist,
     Sale,
     Freeze,
+    Build,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,6 +118,64 @@ pub struct Event {
     pub plot: u32,
     pub kind: Kind,
     pub title: Title,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<Box<Build>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Build {
+    pub plots: Vec<u32>,
+    // Retain original UTF-8 bytes: layout coordinates must not be reserialized.
+    pub body: String,
+}
+
+impl Build {
+    pub fn parse(bytes: Vec<u8>) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Blueprint {
+            p: String,
+            op: String,
+            v: u8,
+            source: Option<String>,
+            estate: Estate,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Estate {
+            v: u8,
+            h: u32,
+            name: String,
+            plots: Vec<(u32, Vec<String>)>,
+            items: Vec<(Option<String>, f64, f64, f64, f64, serde_json::Value)>,
+            models: Vec<serde_json::Value>,
+        }
+        let doc: Blueprint = serde_json::from_slice(&bytes).ok()?;
+        let e = doc.estate;
+        if doc.p != "blockline"
+            || doc.op != "build"
+            || doc.v != 1
+            || e.v != 1
+            || e.name.encode_utf16().count() > 64
+            || e.items.len() > 256
+            || e.models.len() > 16
+            || !(1..=32).contains(&e.plots.len())
+            || doc.source.is_some_and(|s| {
+                !matches!(s.split_once('i'), Some((tx, n)) if tx.parse::<Txid>().is_ok()
+                    && n.parse::<u32>().is_ok_and(|i| i.to_string() == n))
+            })
+        {
+            return None;
+        }
+        let plots: Vec<_> = e.plots.into_iter().map(|(h, _)| h).collect();
+        if !plots.contains(&e.h) || !plots.windows(2).all(|p| p[0] < p[1]) {
+            return None;
+        }
+        Some(Self {
+            plots,
+            body: String::from_utf8(bytes).ok()?,
+        })
+    }
 }
 
 fn taproot(script: &Script) -> bool {
@@ -149,6 +208,9 @@ impl<'a> Registry<'a> {
     }
 
     fn apply(&mut self, event: &Event) {
+        if event.kind == Kind::Build {
+            return;
+        }
         if let Some(old) = self.titles.insert(event.plot, event.title.clone()) {
             if let Some(anchor) = old.anchor {
                 self.live.remove(&anchor);
@@ -289,9 +351,29 @@ impl<'a> Registry<'a> {
                     plot,
                     kind,
                     title,
+                    build: None,
                 };
                 self.apply(&event);
                 history.push(event);
+            }
+        } else if let Some(build) = wire::build(tx) {
+            let owner = &tx.output[0].script_pubkey;
+            if build.plots.iter().all(|h| {
+                self.titles
+                    .get(h)
+                    .is_some_and(|t| t.anchor.is_some() && t.owner == *owner)
+            }) && taproot(&previous(tx.input[0].previous_output)?.script_pubkey)
+            {
+                let plot = build.plots[0];
+                history.push(Event {
+                    height,
+                    tx_index,
+                    txid: tx.compute_txid(),
+                    plot,
+                    kind: Kind::Build,
+                    title: self.titles[&plot].clone(),
+                    build: Some(Box::new(build)),
+                });
             }
         } else if let Some(plot) = self.candidate(height, tx, previous)? {
             let txid = tx.compute_txid();
@@ -309,6 +391,7 @@ impl<'a> Registry<'a> {
                 plot,
                 kind: Kind::Claim,
                 title,
+                build: None,
             };
             self.apply(&event);
             history.push(event);
