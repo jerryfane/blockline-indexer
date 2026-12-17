@@ -10,7 +10,7 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="#run-a-local-index">Run a local index</a> ·
-  <a href="#protocol-v1">Protocol v1</a> ·
+  <a href="#protocol">Protocol</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="LICENSE">MIT license</a>
 </p>
@@ -20,7 +20,7 @@ A Bitcoin block height is a place on the Blockline map. A player can claim a bui
 Anyone with the same rules and Bitcoin blocks can reconstruct the registry. No publisher database, privileged minter or `ord` index required. The CLI reads transactions; it never signs or broadcasts them.
 
 > [!WARNING]
-> **Experimental · regtest only.** There is no live deployment or official treasury. The public preview mixes a labeled regtest snapshot with separate local simulations. Don't use real funds: a losing claim can still pay, and an ordinary wallet transfer can permanently freeze a deed.
+> **Experimental · regtest only.** There is no live deployment or official treasury. The public preview mixes a labeled regtest snapshot with separate local simulations. Don't use real funds: a losing claim or open-sale purchase can still pay, and an ordinary wallet transfer can permanently freeze a deed.
 
 ## Quickstart
 
@@ -67,7 +67,7 @@ cargo build --locked
 | `unclaimed` | No confirmed deed. The mempool wasn't checked. |
 | `available` | No confirmed deed or valid pending claim in this scan. |
 | `pending` | One or more valid candidates seen. Disable minting; nobody has won yet. |
-| `owned` / `listed` | An active deed, off market or explicitly offered for sale. |
+| `owned` / `listed` | An active deed, off market or explicitly offered for sale (`open_sale: true` for `BL2L` open listings, `false` for `BL1L`). Open listings may include advisory `candidates` from `--mempool` without changing `listed` status or picking a winner. |
 | `frozen` | An invalid spend ended the deed's rights. The plot cannot be reclaimed. |
 
 <details>
@@ -87,23 +87,25 @@ blockline-indexer quote LAST_PAID_SATS
 
 </details>
 
-## Protocol v1
+## Protocol
 
-**One plot, one winning reveal, one active title output.** A deed starts off market. Listing is opt-in and every sale returns the plot to the unlisted state. Neighbouring plots can look like one estate in the world while retaining independent deeds.
+**One plot, one winning reveal, one active title output.** A deed starts off market. Listing is opt-in and every sale returns the plot to the unlisted state. Existing v1 (`BL1L`) listings remain v1-only and are never reinterpreted as open-sale consent. Neighbouring plots can look like one estate in the world while retaining independent deeds.
 
 | Action | Required state | Result |
 | :--- | :--- | :--- |
 | Claim | Buildable, unclaimed | First valid confirmed reveal creates the deed. |
-| List · `BL1L` | Owned | Same owner, now listed. |
-| Withdraw · `BL1U` | Listed | Same owner, off market. |
-| Sell · `BL1S` | Listed | Buyer owns the deed, off market at the new last-paid price. |
+| List · `BL1L` | Owned | Same owner, listed for seller-signed `BL1S` sale (`open_sale: false`). |
+| Open list · `BL2L` | Owned | Same owner, listed for fixed-price successor-deed `buy` (`open_sale: true`). |
+| Withdraw · `BL1U` | Listed (`BL1L` or `BL2L`) | Same owner, off market (`open_sale: false`). |
+| Sell · `BL1S` | Listed (`BL1L` only) | Buyer owns the deed, off market at the new last-paid price. Rejected (freezes) on `BL2L` open listings. |
+| Buy (v2) | Listed (`BL2L` only) | First valid confirmed successor-deed reveal replaces deed and anchor, transfers ownership off market (`open_sale: false`), clears builds, and retires the old listing anchor. |
 | Any other title spend | Owned or listed | Frozen. No active rights remain. |
 
 ### Map and registry identity
 
 Plot `h` is keyed by **height**, not block hash. The [v24 survey](plots.bin) fixes **1,188,112 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 5); this survey and postage are incompatible with the earlier rehearsal.
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 6); this format adds `BL2L` open listings and v2 successor-deed purchases alongside the v24 survey and build reveals.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
@@ -191,7 +193,7 @@ Quotes above Bitcoin's total supply minus title postage are rejected.
 <details>
 <summary><strong>Strict transfer format and output order</strong></summary>
 
-Each listing, withdrawal or sale is a separate transaction. Listing does not authorize a future spend. The current holder still signs.
+The holder signs to list or withdraw. A legacy `BL1L` sale also requires the holder to sign the transfer. With `BL2L`, the listing itself is consent: the buyer inscribes a successor instead of spending the seller's deed.
 
 - Input 0 spends the authoritative title outpoint. It has an empty `scriptSig` and a single 64-byte Taproot key-path signature with default sighash. Bitcoin Core validates the spend.
 - Include at least one additional funding input. No other active title may be spent.
@@ -199,11 +201,37 @@ Each listing, withdrawal or sale is a separate transaction. Listing does not aut
 
 | Marker | Outputs in order, before the marker |
 | :--- | :--- |
-| `BL1L` | Same owner's title, optional change |
-| `BL1U` | Same owner's title, optional change |
-| `BL1S` | New owner's title, exact seller proceeds to the previous owner script, exact service fee to the treasury, optional change to the new owner script only |
+| `BL1L` | Same owner's title, optional change (`open_sale: false`) |
+| `BL2L` | Same owner's title, optional change (`open_sale: true`, authorizes v2 `buy` without seller reapproval) |
+| `BL1U` | Same owner's title, optional change (cancels either `BL1L` or `BL2L`) |
+| `BL1S` | New owner's title, exact seller proceeds to the previous owner script, exact service fee to the treasury, optional change to the new owner script only (`BL1L` listings only) |
 
 The indexer checks outputs, not identities, private-key transfers or side payments. These rules govern recognition in Blockline, not Bitcoin consensus.
+
+</details>
+
+### Fixed-price successor deeds (v2 `buy`)
+
+When an owner lists a plot with `BL2L`, any buyer can purchase it at the fixed resale quote without seller reapproval by inscribing a v2 successor deed. The earliest valid confirmed purchase wins by **block height → transaction position**. Competing losing purchases may still pay the seller and treasury.
+
+```json
+{"p":"blockline","v":2,"op":"buy","block":47,"prev":"<lowercase64hextxid>i0","listing":"<lowercase64hextxid>:0"}
+```
+
+<details>
+<summary><strong>Exact successor-deed purchase format</strong></summary>
+
+- The body is canonical ASCII with lowercase 64-hex transaction IDs, matching the plot height, current deed inscription (`<deed>i0`), and current `BL2L` listing anchor (`<listing_txid>:0`). No leading zeroes, whitespace, extra fields or trailing newline.
+- One P2TR commit input (never spending a live title), empty `scriptSig`, and three witness items: a 64-byte default-sighash Schnorr signature, the same tapscript form as `build` (using the buyer's destination P2TR output key for `OP_CHECKSIG` and one canonical `OP_PUSHDATA1` body push), and a 33-byte control block (`0xc0`/`0xc1`, no annex).
+- Exactly three outputs, in order (no change output):
+
+| Index | Destination | Value |
+| ---: | :--- | ---: |
+| 0 | Buyer's P2TR successor title (distinct from treasury and seller) | 546 sats |
+| 1 | Current owner's P2TR script | Quoted seller proceeds |
+| 2 | Treasury P2TR | Quoted service fee |
+
+On the first valid confirmed `buy`, the deed and live anchor become `<buy_txid>i0` and `<buy_txid>:0`, ownership transfers to the buyer at the new `paid_sats`, `listed` and `open_sale` reset to `false`, active builds on the plot are cleared, and the previous listing anchor is retired (later spends of the retired anchor do not freeze the successor deed). Stale, unlisted, or `BL1L`-listed purchases are ignored. With `--mempool`, valid unconfirmed purchases are recorded in the snapshot's `pending` map and shown in `plot` as advisory `candidates` while `status` stays `"listed"`.
 
 </details>
 

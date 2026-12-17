@@ -95,6 +95,8 @@ pub struct Title {
     pub owner: ScriptBuf,
     pub paid_sats: u64,
     pub listed: bool,
+    #[serde(default)]
+    pub open_sale: bool,
     // None means no live rights. Retain the last recognized owner for audit, not authorization.
     pub anchor: Option<OutPoint>,
 }
@@ -258,6 +260,57 @@ impl<'a> Registry<'a> {
         Ok(Some(plot))
     }
 
+    fn buy_transition(
+        &self,
+        buy: &wire::Buy,
+        tx: &Transaction,
+        previous: impl FnOnce(OutPoint) -> Result<TxOut>,
+    ) -> Result<Option<Title>> {
+        let Some(old) = self.titles.get(&buy.plot) else {
+            return Ok(None);
+        };
+        let Some(q) = quote(old.paid_sats) else {
+            return Ok(None);
+        };
+        if !old.listed
+            || !old.open_sale
+            || old.deed != buy.prev
+            || old.anchor != Some(buy.listing)
+            || self.live.contains_key(&tx.input[0].previous_output)
+            || tx.output.len() != 3
+            || !self.recipient(&tx.output[0])
+            || tx.output[0].script_pubkey == old.owner
+            || !pays(&tx.output[1], &old.owner, q.seller_sats)
+            || !pays(&tx.output[2], &self.treasury, q.service_sats)
+        {
+            return Ok(None);
+        }
+        if !taproot(&previous(tx.input[0].previous_output)?.script_pubkey) {
+            return Ok(None);
+        }
+        let txid = tx.compute_txid();
+        Ok(Some(Title {
+            deed: txid,
+            owner: tx.output[0].script_pubkey.clone(),
+            paid_sats: q.price_sats,
+            listed: false,
+            open_sale: false,
+            anchor: Some(OutPoint::new(txid, 0)),
+        }))
+    }
+
+    // Confirmed blocks and the advisory mempool use the same purchase predicate.
+    pub fn buy_candidate(
+        &self,
+        tx: &Transaction,
+        previous: impl FnOnce(OutPoint) -> Result<TxOut>,
+    ) -> Result<Option<u32>> {
+        let Some(buy) = wire::buy(tx) else {
+            return Ok(None);
+        };
+        Ok(self.buy_transition(&buy, tx, previous)?.map(|_| buy.plot))
+    }
+
     fn recipient(&self, out: &TxOut) -> bool {
         out.value.to_sat() == POSTAGE
             && taproot(&out.script_pubkey)
@@ -275,8 +328,8 @@ impl<'a> Registry<'a> {
         let mut next = old.clone();
         next.anchor = Some(OutPoint::new(tx.compute_txid(), 0));
         let kind = match wire::action(tx)? {
-            action @ (Action::List | Action::Unlist) => {
-                let list = action == Action::List;
+            action @ (Action::List | Action::OpenList | Action::Unlist) => {
+                let list = action != Action::Unlist;
                 if old.listed == list
                     || destination.script_pubkey != old.owner
                     || !(2..=3).contains(&tx.output.len())
@@ -284,6 +337,7 @@ impl<'a> Registry<'a> {
                     return None;
                 }
                 next.listed = list;
+                next.open_sale = action == Action::OpenList;
                 if list {
                     Kind::List
                 } else {
@@ -293,6 +347,7 @@ impl<'a> Registry<'a> {
             Action::Sell => {
                 let q = quote(old.paid_sats)?;
                 if !old.listed
+                    || old.open_sale
                     || destination.script_pubkey == old.owner
                     || !(4..=5).contains(&tx.output.len())
                     || !pays(&tx.output[1], &old.owner, q.seller_sats)
@@ -305,6 +360,7 @@ impl<'a> Registry<'a> {
                 next.owner = destination.script_pubkey.clone();
                 next.paid_sats = q.price_sats;
                 next.listed = false;
+                next.open_sale = false;
                 Kind::Sale
             }
         };
@@ -340,6 +396,7 @@ impl<'a> Registry<'a> {
                         Title {
                             anchor: None,
                             listed: false,
+                            open_sale: false,
                             ..old.clone()
                         },
                     )
@@ -375,6 +432,20 @@ impl<'a> Registry<'a> {
                     build: Some(Box::new(build)),
                 });
             }
+        } else if let Some(buy) = wire::buy(tx) {
+            if let Some(title) = self.buy_transition(&buy, tx, previous)? {
+                let event = Event {
+                    height,
+                    tx_index,
+                    txid: title.deed,
+                    plot: buy.plot,
+                    kind: Kind::Sale,
+                    title,
+                    build: None,
+                };
+                self.apply(&event);
+                history.push(event);
+            }
         } else if let Some(plot) = self.candidate(height, tx, previous)? {
             let txid = tx.compute_txid();
             let title = Title {
@@ -382,6 +453,7 @@ impl<'a> Registry<'a> {
                 owner: tx.output[0].script_pubkey.clone(),
                 paid_sats: self.rules.epoch(height).unwrap().mint_sats,
                 listed: false,
+                open_sale: false,
                 anchor: Some(OutPoint::new(txid, 0)),
             };
             let event = Event {

@@ -1,4 +1,4 @@
-use bitcoin::{Transaction, XOnlyPublicKey};
+use bitcoin::{OutPoint, Transaction, Txid, XOnlyPublicKey};
 
 const OP_0: u8 = 0x00;
 const OP_IF: u8 = 0x63;
@@ -49,11 +49,33 @@ const SCRIPT_HEADER_LEN: usize = 1 + 32 + ENVELOPE_HEADER_AFTER_PUBKEY.len();
 const MIN_SCRIPT_LEN: usize = SCRIPT_HEADER_LEN + 1 + MIN_BODY_LEN + 1;
 const MAX_SCRIPT_LEN: usize = SCRIPT_HEADER_LEN + 1 + MAX_BODY_LEN + 1;
 
+const BUY_PREFIX: &[u8] = br#"{"p":"blockline","v":2,"op":"buy","block":"#;
+const BUY_PREV_MID: &[u8] = br#","prev":""#;
+const BUY_LISTING_MID: &[u8] = br#"i0","listing":""#;
+const BUY_SUFFIX: &[u8] = br#":0"}"#;
+const TXID_HEX_LEN: usize = 64;
+const MIN_BUY_BODY_LEN: usize = BUY_PREFIX.len()
+    + 1
+    + BUY_PREV_MID.len()
+    + TXID_HEX_LEN
+    + BUY_LISTING_MID.len()
+    + TXID_HEX_LEN
+    + BUY_SUFFIX.len();
+const MAX_BUY_BODY_LEN: usize = MIN_BUY_BODY_LEN + 9;
+
 #[derive(Copy, Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     List,
+    OpenList,
     Unlist,
     Sell,
+}
+
+#[derive(Copy, Debug, Clone, PartialEq, Eq)]
+pub struct Buy {
+    pub plot: u32,
+    pub prev: Txid,
+    pub listing: OutPoint,
 }
 
 pub fn claim(tx: &Transaction) -> Option<u32> {
@@ -78,9 +100,12 @@ pub fn claim(tx: &Transaction) -> Option<u32> {
     parse_claim_script(script)
 }
 
-// A second inscription on a separate commit. The first CHECKSIG must be
-// executed with the deed's *output* key, not the commit's internal key.
-pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
+// Both builds and purchases must be signed by the key receiving output 0,
+// not just the internal key of an unrelated inscription commit.
+fn signed_envelope(tx: &Transaction, outputs: usize) -> Option<&[u8]> {
+    if tx.output.len() != outputs {
+        return None;
+    }
     let [input] = tx.input.as_slice() else {
         return None;
     };
@@ -97,16 +122,19 @@ pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
         return None;
     };
     let (key, rest) = rest.split_at_checked(32)?;
-    if tx.output.len() != 1
-        || tx.output[0].value.to_sat() != crate::land::POSTAGE
+    if tx.output[0].value.to_sat() != crate::land::POSTAGE
         || !tx.output[0].script_pubkey.is_p2tr()
         || &tx.output[0].script_pubkey.as_bytes()[2..] != key
     {
         return None;
     }
-    let mut pushes = rest
-        .strip_prefix(ENVELOPE_HEADER_AFTER_PUBKEY)?
-        .strip_suffix(&[OP_ENDIF])?;
+    XOnlyPublicKey::from_slice(key).ok()?;
+    rest.strip_prefix(ENVELOPE_HEADER_AFTER_PUBKEY)?
+        .strip_suffix(&[OP_ENDIF])
+}
+
+pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
+    let mut pushes = signed_envelope(tx, 1)?;
     const MAX: usize = 48 * 1024 + 256;
     if pushes.len() > MAX + MAX.div_ceil(520) * 3 {
         return None;
@@ -135,6 +163,18 @@ pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
     crate::land::Build::parse(body)
 }
 
+pub fn buy(tx: &Transaction) -> Option<Buy> {
+    let [0x4c, len, body @ ..] = signed_envelope(tx, 3)? else {
+        return None;
+    };
+    if body.len() != usize::from(*len)
+        || !(MIN_BUY_BODY_LEN..=MAX_BUY_BODY_LEN).contains(&body.len())
+    {
+        return None;
+    }
+    parse_canonical_buy_body(body)
+}
+
 pub fn action(tx: &Transaction) -> Option<Action> {
     let input = tx.input.first()?;
     if !input.script_sig.is_empty() || input.witness.len() != 1 {
@@ -149,6 +189,7 @@ pub fn action(tx: &Transaction) -> Option<Action> {
     }
     match output.script_pubkey.as_bytes() {
         [OP_RETURN, 0x04, b'B', b'L', b'1', b'L'] => Some(Action::List),
+        [OP_RETURN, 0x04, b'B', b'L', b'2', b'L'] => Some(Action::OpenList),
         [OP_RETURN, 0x04, b'B', b'L', b'1', b'U'] => Some(Action::Unlist),
         [OP_RETURN, 0x04, b'B', b'L', b'1', b'S'] => Some(Action::Sell),
         _ => None,
@@ -188,6 +229,33 @@ fn parse_canonical_claim_body(body: &[u8]) -> Option<u32> {
     parse_canonical_u32(digits)
 }
 
+fn parse_canonical_buy_body(body: &[u8]) -> Option<Buy> {
+    let rest = body.strip_prefix(BUY_PREFIX)?.strip_suffix(BUY_SUFFIX)?;
+    let tail_len = BUY_PREV_MID.len() + TXID_HEX_LEN + BUY_LISTING_MID.len() + TXID_HEX_LEN;
+    if rest.len() <= tail_len {
+        return None;
+    }
+    let (digits, tail) = rest.split_at(rest.len() - tail_len);
+    let plot = parse_canonical_u32(digits)?;
+    let tail = tail.strip_prefix(BUY_PREV_MID)?;
+    let (prev_hex, tail) = tail.split_at(TXID_HEX_LEN);
+    let prev = parse_lowercase_txid(prev_hex)?;
+    let listing_hex = tail.strip_prefix(BUY_LISTING_MID)?;
+    let listing_txid = parse_lowercase_txid(listing_hex)?;
+    Some(Buy {
+        plot,
+        prev,
+        listing: OutPoint::new(listing_txid, 0),
+    })
+}
+
+fn parse_lowercase_txid(hex: &[u8]) -> Option<Txid> {
+    if hex.len() != TXID_HEX_LEN || !hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    std::str::from_utf8(hex).ok()?.parse().ok()
+}
+
 fn parse_canonical_u32(digits: &[u8]) -> Option<u32> {
     if digits.is_empty() || digits.len() > 10 {
         return None;
@@ -219,6 +287,37 @@ pub(crate) fn claim_witness(plot: u32) -> bitcoin::Witness {
     script.push(PUSH_32);
     script.extend_from_slice(&TEST_XONLY_PUBKEY);
     script.extend_from_slice(ENVELOPE_HEADER_AFTER_PUBKEY);
+    script.push(body_bytes.len() as u8);
+    script.extend_from_slice(body_bytes);
+    script.push(OP_ENDIF);
+
+    let mut control_block = [0u8; CONTROL_BLOCK_LEN];
+    control_block[0] = TAPSCRIPT_LEAF_EVEN;
+    control_block[1..].copy_from_slice(&TEST_XONLY_PUBKEY);
+
+    let mut witness = bitcoin::Witness::new();
+    witness.push([0x11u8; SCHNORR_DEFAULT_SIG_LEN]);
+    witness.push(script);
+    witness.push(control_block);
+    witness
+}
+
+#[cfg(test)]
+pub(crate) fn buy_witness(
+    key: &[u8; 32],
+    plot: u32,
+    prev: Txid,
+    listing: Txid,
+) -> bitcoin::Witness {
+    let body = format!(
+        r#"{{"p":"blockline","v":2,"op":"buy","block":{plot},"prev":"{prev}i0","listing":"{listing}:0"}}"#
+    );
+    let body_bytes = body.as_bytes();
+    let mut script = Vec::with_capacity(SCRIPT_HEADER_LEN + 2 + body_bytes.len() + 1);
+    script.push(PUSH_32);
+    script.extend_from_slice(key);
+    script.extend_from_slice(ENVELOPE_HEADER_AFTER_PUBKEY);
+    script.push(0x4c);
     script.push(body_bytes.len() as u8);
     script.extend_from_slice(body_bytes);
     script.push(OP_ENDIF);
@@ -589,6 +688,7 @@ mod tests {
     fn action_parses_valid_actions_and_allows_extra_inputs_and_earlier_outputs() {
         for (tag, expected) in [
             (b"BL1L", Action::List),
+            (b"BL2L", Action::OpenList),
             (b"BL1U", Action::Unlist),
             (b"BL1S", Action::Sell),
         ] {
@@ -677,6 +777,326 @@ mod tests {
         ];
         for spk in bad_scripts {
             assert_eq!(action(&op_return_tx(spk.to_vec(), Amount::ZERO)), None);
+        }
+    }
+
+    fn p2tr_spk(key: &[u8; 32]) -> ScriptBuf {
+        let mut bytes = Vec::with_capacity(34);
+        bytes.push(0x51);
+        bytes.push(0x20);
+        bytes.extend_from_slice(key);
+        ScriptBuf::from_bytes(bytes)
+    }
+
+    fn buy_tx_with_witness(key: &[u8; 32], witness: Witness) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness,
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: p2tr_spk(key),
+                },
+                TxOut {
+                    value: Amount::from_sat(12_400),
+                    script_pubkey: p2tr_spk(&TEST_XONLY_PUBKEY),
+                },
+                TxOut {
+                    value: Amount::from_sat(600),
+                    script_pubkey: p2tr_spk(&TEST_XONLY_PUBKEY),
+                },
+            ],
+        }
+    }
+
+    fn buy_script_with_body(key: &[u8; 32], body: &[u8]) -> Vec<u8> {
+        let mut script = Vec::with_capacity(SCRIPT_HEADER_LEN + 2 + body.len() + 1);
+        script.push(PUSH_32);
+        script.extend_from_slice(key);
+        script.extend_from_slice(ENVELOPE_HEADER_AFTER_PUBKEY);
+        script.push(0x4c);
+        script.push(body.len() as u8);
+        script.extend_from_slice(body);
+        script.push(OP_ENDIF);
+        script
+    }
+
+    #[test]
+    fn buy_accepts_seeded_256_valid_and_boundary_inputs() {
+        use bitcoin::hashes::Hash;
+        let mut plots: Vec<u32> = vec![
+            0,
+            1,
+            9,
+            10,
+            47,
+            99,
+            100,
+            104,
+            999,
+            1_000,
+            65_535,
+            65_536,
+            999_999,
+            1_000_000,
+            i32::MAX as u32,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut state: u64 = 0x5eed_b0c2_b070_2026;
+        while plots.len() < 256 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            plots.push((state as u32) ^ ((state >> 32) as u32));
+        }
+        assert_eq!(plots.len(), 256);
+
+        for (idx, plot) in plots.into_iter().enumerate() {
+            let mut prev_bytes = [0u8; 32];
+            let mut list_bytes = [0u8; 32];
+            if idx == 0 {
+                prev_bytes.fill(0x00);
+                list_bytes.fill(0xff);
+            } else {
+                for b in &mut prev_bytes {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *b = state as u8;
+                }
+                for b in &mut list_bytes {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *b = state as u8;
+                }
+            }
+            let prev = Txid::from_byte_array(prev_bytes);
+            let listing_txid = Txid::from_byte_array(list_bytes);
+            let mut witness = buy_witness(&TEST_XONLY_PUBKEY, plot, prev, listing_txid);
+            if idx % 2 == 1 {
+                let sig = witness.nth(0).unwrap().to_vec();
+                let script = witness.nth(1).unwrap().to_vec();
+                let cb = valid_control_block(TAPSCRIPT_LEAF_ODD);
+                witness = witness_parts(&sig, &script, &cb);
+            }
+            let tx = buy_tx_with_witness(&TEST_XONLY_PUBKEY, witness);
+            assert_eq!(
+                buy(&tx),
+                Some(Buy {
+                    plot,
+                    prev,
+                    listing: OutPoint::new(listing_txid, 0),
+                }),
+                "buy idx {idx} plot {plot}"
+            );
+        }
+    }
+
+    #[test]
+    fn buy_rejects_malformed_envelopes_and_seeded_mutations() {
+        use bitcoin::hashes::Hash;
+        let valid_sig = [0x11u8; SCHNORR_DEFAULT_SIG_LEN];
+        let valid_cb = valid_control_block(TAPSCRIPT_LEAF_EVEN);
+        let prev = Txid::from_byte_array([0xab; 32]);
+        let listing = Txid::from_byte_array([0xcd; 32]);
+        let valid_body = format!(
+            r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+        );
+        let valid_script = buy_script_with_body(&TEST_XONLY_PUBKEY, valid_body.as_bytes());
+        let base_tx = buy_tx_with_witness(
+            &TEST_XONLY_PUBKEY,
+            witness_parts(&valid_sig, &valid_script, &valid_cb),
+        );
+        assert!(buy(&base_tx).is_some());
+
+        // Input / output count, postage, key match, scriptSig, witness checks.
+        let mut no_in = base_tx.clone();
+        no_in.input.clear();
+        assert_eq!(buy(&no_in), None);
+
+        let mut two_in = base_tx.clone();
+        two_in.input.push(TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        });
+        assert_eq!(buy(&two_in), None);
+
+        let mut bad_scriptsig = base_tx.clone();
+        bad_scriptsig.input[0].script_sig = ScriptBuf::from_bytes(vec![0x00]);
+        assert_eq!(buy(&bad_scriptsig), None);
+
+        let mut two_out = base_tx.clone();
+        two_out.output.pop();
+        assert_eq!(buy(&two_out), None);
+
+        let mut four_out = base_tx.clone();
+        four_out.output.push(TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: p2tr_spk(&TEST_XONLY_PUBKEY),
+        });
+        assert_eq!(buy(&four_out), None);
+
+        let mut bad_postage = base_tx.clone();
+        bad_postage.output[0].value = Amount::from_sat(547);
+        assert_eq!(buy(&bad_postage), None);
+
+        let mut mismatched_key = base_tx.clone();
+        let mut other_key = TEST_XONLY_PUBKEY;
+        other_key[0] ^= 1;
+        mismatched_key.output[0].script_pubkey = p2tr_spk(&other_key);
+        assert_eq!(buy(&mismatched_key), None);
+
+        let mut bad_pk_script = valid_script.clone();
+        bad_pk_script[1..33].fill(0xff);
+        assert_eq!(
+            buy(&buy_tx_with_witness(
+                &[0xff; 32],
+                witness_parts(&valid_sig, &bad_pk_script, &valid_cb)
+            )),
+            None
+        );
+
+        // Non-default sighash and annex.
+        let sig65 = [&[0x11u8; 64][..], &[0x01]].concat();
+        assert_eq!(
+            buy(&buy_tx_with_witness(
+                &TEST_XONLY_PUBKEY,
+                witness_parts(&sig65, &valid_script, &valid_cb)
+            )),
+            None
+        );
+        let mut annex = base_tx.clone();
+        annex.input[0].witness.push([0x50, 0x01]);
+        assert_eq!(buy(&annex), None);
+
+        // Non-minimal OP_PUSHDATA2 push instead of OP_PUSHDATA1.
+        let mut pushdata2 = Vec::new();
+        pushdata2.push(PUSH_32);
+        pushdata2.extend_from_slice(&TEST_XONLY_PUBKEY);
+        pushdata2.extend_from_slice(ENVELOPE_HEADER_AFTER_PUBKEY);
+        pushdata2.push(0x4d);
+        pushdata2.extend_from_slice(&(valid_body.len() as u16).to_le_bytes());
+        pushdata2.extend_from_slice(valid_body.as_bytes());
+        pushdata2.push(OP_ENDIF);
+        assert_eq!(
+            buy(&buy_tx_with_witness(
+                &TEST_XONLY_PUBKEY,
+                witness_parts(&valid_sig, &pushdata2, &valid_cb)
+            )),
+            None
+        );
+
+        // Split body into two pushes.
+        let mut split = Vec::new();
+        split.push(PUSH_32);
+        split.extend_from_slice(&TEST_XONLY_PUBKEY);
+        split.extend_from_slice(ENVELOPE_HEADER_AFTER_PUBKEY);
+        split.push(0x4c);
+        split.push(100);
+        split.extend_from_slice(&valid_body.as_bytes()[..100]);
+        split.push(0x4c);
+        split.push((valid_body.len() - 100) as u8);
+        split.extend_from_slice(&valid_body.as_bytes()[100..]);
+        split.push(OP_ENDIF);
+        assert_eq!(
+            buy(&buy_tx_with_witness(
+                &TEST_XONLY_PUBKEY,
+                witness_parts(&valid_sig, &split, &valid_cb)
+            )),
+            None
+        );
+
+        // Trailing opcode after OP_ENDIF.
+        let mut trailing = valid_script.clone();
+        trailing.push(0x61);
+        assert_eq!(
+            buy(&buy_tx_with_witness(
+                &TEST_XONLY_PUBKEY,
+                witness_parts(&valid_sig, &trailing, &valid_cb)
+            )),
+            None
+        );
+
+        // Malformed canonical JSON bodies (uppercase hex, wrong suffix, leading zero, whitespace, version, etc.).
+        let upper_prev = prev.to_string().to_ascii_uppercase();
+        let upper_listing = listing.to_string().to_ascii_uppercase();
+        let bad_bodies = [
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":047,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{upper_prev}i0","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{prev}i0","listing":"{upper_listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{prev}i1","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{prev}i0","listing":"{listing}:1"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":1,"op":"buy","block":47,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"claim","block":47,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block": 47,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"listing":"{listing}:0","prev":"{prev}i0"}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":47,"prev":"{prev}i0","listing":"{listing}:0","x":1}}"#
+            ),
+            format!(
+                r#"{{"p":"blockline","v":2,"op":"buy","block":4294967296,"prev":"{prev}i0","listing":"{listing}:0"}}"#
+            ),
+        ];
+        for body in &bad_bodies {
+            let script = buy_script_with_body(&TEST_XONLY_PUBKEY, body.as_bytes());
+            assert_eq!(
+                buy(&buy_tx_with_witness(
+                    &TEST_XONLY_PUBKEY,
+                    witness_parts(&valid_sig, &script, &valid_cb)
+                )),
+                None,
+                "expected rejection for {body}"
+            );
+        }
+
+        // Seeded single-byte mutations across every header/envelope/push/endif byte.
+        let mut seed = 0x5eed_cafeu32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mut mutated = valid_script.clone();
+            let header_and_push = SCRIPT_HEADER_LEN + 2;
+            let idx = if seed & 1 == 0 {
+                (seed as usize >> 1) % header_and_push
+            } else {
+                mutated.len() - 1
+            };
+            mutated[idx] ^= 1;
+            assert_eq!(
+                buy(&buy_tx_with_witness(
+                    &TEST_XONLY_PUBKEY,
+                    witness_parts(&valid_sig, &mutated, &valid_cb)
+                )),
+                None,
+                "mutated byte {idx}"
+            );
         }
     }
 }

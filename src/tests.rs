@@ -448,3 +448,443 @@ fn reorg_restores_listing_and_discards_pending_view() {
     state.pending = Some(BTreeMap::new());
     assert_eq!(state.plot(104).unwrap()["status"], "available");
 }
+
+fn open_list(anchor: OutPoint, seller: u8) -> Transaction {
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            input(anchor, Witness::from_slice(&[[4; 64]])),
+            input(
+                OutPoint::new(Txid::from_byte_array([6; 32]), 0),
+                Witness::new(),
+            ),
+        ],
+        output: vec![
+            out(seller, 546),
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 4, b'B', b'L', b'2', b'L']),
+            },
+        ],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn buy_tx(
+    plot: u32,
+    buyer: u8,
+    seller: u8,
+    prev: Txid,
+    listing: Txid,
+    seller_sats: u64,
+    service_sats: u64,
+    nonce: u32,
+) -> Transaction {
+    let buyer_spk = owner(buyer).script_pubkey();
+    let key: [u8; 32] = buyer_spk.as_bytes()[2..].try_into().unwrap();
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![input(
+            OutPoint::new(Txid::from_byte_array([buyer.wrapping_add(10); 32]), nonce),
+            wire::buy_witness(&key, plot, prev, listing),
+        )],
+        output: vec![
+            out(buyer, 546),
+            out(seller, seller_sats),
+            out(3, service_sats),
+        ],
+    }
+}
+
+#[test]
+fn successor_deed_open_sale_same_block_order_and_invalid_first() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    let claim_tx = claim(104, 1);
+    apply(&mut r, &mut log, &claim_tx);
+    let deed0 = claim_tx.compute_txid();
+
+    // v1 BL1L listing must NOT allow v2 buy.
+    let v1_list = action(anchor(&r), b'L', vec![out(1, 546)]);
+    apply(&mut r, &mut log, &v1_list);
+    assert!(r.titles[&104].listed);
+    assert!(!r.titles[&104].open_sale);
+    let v1_buy = buy_tx(104, 2, 1, deed0, v1_list.compute_txid(), 12_400, 600, 1);
+    apply(&mut r, &mut log, &v1_buy);
+    assert_eq!(r.titles[&104].owner, owner(1).script_pubkey());
+    assert_eq!(r.titles[&104].deed, deed0);
+
+    // BL1U cancels v1 listing, then BL2L opens fixed-price successor sale.
+    let unlist1 = action(anchor(&r), b'U', vec![out(1, 546)]);
+    apply(&mut r, &mut log, &unlist1);
+    assert!(!r.titles[&104].listed && !r.titles[&104].open_sale);
+
+    let list2 = open_list(anchor(&r), 1);
+    apply(&mut r, &mut log, &list2);
+    assert_eq!(log.last().unwrap().kind, Kind::List);
+    assert!(r.titles[&104].listed);
+    assert!(r.titles[&104].open_sale);
+    let listing_txid = list2.compute_txid();
+
+    // BL1S must NOT sell an open listing (attempting to spend anchor with BL1S freezes).
+    {
+        let mut r_clone = Registry::new(&rules, &log).unwrap();
+        let mut log_clone = vec![];
+        let bl1s = action(
+            anchor(&r_clone),
+            b'S',
+            vec![out(2, 546), out(1, 12_400), out(3, 600)],
+        );
+        apply(&mut r_clone, &mut log_clone, &bl1s);
+        assert_eq!(log_clone.last().unwrap().kind, Kind::Freeze);
+        assert_eq!(r_clone.titles[&104].anchor, None);
+        assert!(!r_clone.titles[&104].open_sale);
+    }
+
+    // Invalid buys placed before valid buys must be rejected without closing the listing.
+    let valid_a = buy_tx(104, 2, 1, deed0, listing_txid, 12_400, 600, 1);
+    let valid_b = buy_tx(104, 4, 1, deed0, listing_txid, 12_400, 600, 2);
+
+    let mut wrong_seller_amt = valid_a.clone();
+    wrong_seller_amt.output[1].value = Amount::from_sat(12_399);
+    let mut wrong_fee_amt = valid_a.clone();
+    wrong_fee_amt.output[2].value = Amount::from_sat(601);
+    let mut wrong_seller_dest = valid_a.clone();
+    wrong_seller_dest.output[1] = out(4, 12_400);
+    let mut wrong_treasury_dest = valid_a.clone();
+    wrong_treasury_dest.output[2] = out(4, 600);
+    let mut extra_change = valid_a.clone();
+    extra_change.output.push(out(2, 1000));
+    let buyer_is_seller = buy_tx(104, 1, 1, deed0, listing_txid, 12_400, 600, 3);
+    let buyer_is_treasury = buy_tx(104, 3, 1, deed0, listing_txid, 12_400, 600, 4);
+    let wrong_prev = buy_tx(104, 2, 1, listing_txid, listing_txid, 12_400, 600, 5);
+    let wrong_listing = buy_tx(104, 2, 1, deed0, deed0, 12_400, 600, 6);
+
+    let before_invalid = log.len();
+    for bad in [
+        wrong_seller_amt,
+        wrong_fee_amt,
+        wrong_seller_dest,
+        wrong_treasury_dest,
+        extra_change,
+        buyer_is_seller,
+        buyer_is_treasury,
+        wrong_prev,
+        wrong_listing,
+    ] {
+        apply(&mut r, &mut log, &bad);
+    }
+    // Non-Taproot prevout must also be rejected.
+    r.index(
+        105,
+        99,
+        &valid_a,
+        |_| {
+            Ok(TxOut {
+                value: Amount::from_sat(20_000),
+                script_pubkey: ScriptBuf::new(),
+            })
+        },
+        &mut log,
+    )
+    .unwrap();
+    // Buy spending the live listing anchor must be rejected as a candidate.
+    let mut spends_anchor = valid_a.clone();
+    spends_anchor.input[0].previous_output = anchor(&r);
+    assert_eq!(
+        r.buy_candidate(&spends_anchor, |_| Ok(out(7, 20_000)))
+            .unwrap(),
+        None
+    );
+    assert_eq!(log.len(), before_invalid);
+    assert!(r.titles[&104].listed && r.titles[&104].open_sale);
+
+    // Competing valid buys in the same block: lower tx_index (valid_a) wins, loser (valid_b) ignored.
+    let mut r_rev = Registry::new(&rules, &log).unwrap();
+    r.index(106, 1, &valid_a, |_| Ok(out(7, 20_000)), &mut log)
+        .unwrap();
+    r.index(106, 2, &valid_b, |_| Ok(out(7, 20_000)), &mut log)
+        .unwrap();
+    let title = &r.titles[&104];
+    assert_eq!(title.deed, valid_a.compute_txid());
+    assert_eq!(title.anchor, Some(OutPoint::new(valid_a.compute_txid(), 0)));
+    assert_eq!(title.owner, owner(2).script_pubkey());
+    assert_eq!(title.paid_sats, 13_000);
+    assert!(!title.listed);
+    assert!(!title.open_sale);
+    assert_eq!(log.last().unwrap().kind, Kind::Sale);
+    assert_eq!(log.last().unwrap().txid, valid_a.compute_txid());
+
+    // Spending the retired old listing anchor later does NOT freeze the new owner's title.
+    let late_unlist = action(OutPoint::new(listing_txid, 0), b'U', vec![out(1, 546)]);
+    r.index(106, 3, &late_unlist, |_| Ok(out(7, 20_000)), &mut log)
+        .unwrap();
+    assert_eq!(r.titles[&104].owner, owner(2).script_pubkey());
+    assert_eq!(
+        r.titles[&104].anchor,
+        Some(OutPoint::new(valid_a.compute_txid(), 0))
+    );
+
+    // Reverse same-block order: valid_b at lower tx_index wins instead.
+    let mut log_rev = vec![];
+    r_rev
+        .index(106, 1, &valid_b, |_| Ok(out(7, 20_000)), &mut log_rev)
+        .unwrap();
+    r_rev
+        .index(106, 2, &valid_a, |_| Ok(out(7, 20_000)), &mut log_rev)
+        .unwrap();
+    assert_eq!(r_rev.titles[&104].owner, owner(4).script_pubkey());
+    assert_eq!(r_rev.titles[&104].deed, valid_b.compute_txid());
+}
+
+#[test]
+fn successor_deed_cancellation_stale_relist_and_builds() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut log = vec![];
+    let claim104 = claim(104, 1);
+    apply(&mut r, &mut log, &claim104);
+    let mut claim8 = claim(8, 1);
+    claim8.input[0].previous_output.vout = 2;
+    apply(&mut r, &mut log, &claim8);
+    let joined = reveal(1, &[8, 104], 5);
+    apply(&mut r, &mut log, &joined);
+
+    // Open-list, cancel with BL1U, verify cancelled listing rejects buy.
+    let list1 = open_list(anchor(&r), 1);
+    apply(&mut r, &mut log, &list1);
+    let cancel = action(anchor(&r), b'U', vec![out(1, 546)]);
+    apply(&mut r, &mut log, &cancel);
+    assert_eq!(log.last().unwrap().kind, Kind::Unlist);
+    assert!(!r.titles[&104].listed && !r.titles[&104].open_sale);
+
+    let stale_buy = buy_tx(
+        104,
+        2,
+        1,
+        claim104.compute_txid(),
+        list1.compute_txid(),
+        12_400,
+        600,
+        1,
+    );
+    apply(&mut r, &mut log, &stale_buy);
+    assert_eq!(r.titles[&104].owner, owner(1).script_pubkey());
+
+    // Relist with BL2L: stale_buy targeting list1 must still be rejected; fresh buy targeting list2 succeeds.
+    let list2 = open_list(anchor(&r), 1);
+    apply(&mut r, &mut log, &list2);
+    apply(&mut r, &mut log, &stale_buy);
+    assert_eq!(r.titles[&104].owner, owner(1).script_pubkey());
+
+    let fresh_buy = buy_tx(
+        104,
+        2,
+        1,
+        claim104.compute_txid(),
+        list2.compute_txid(),
+        12_400,
+        600,
+        2,
+    );
+    apply(&mut r, &mut log, &fresh_buy);
+    let deed1 = fresh_buy.compute_txid();
+    assert_eq!(r.titles[&104].deed, deed1);
+    assert_eq!(r.titles[&104].owner, owner(2).script_pubkey());
+
+    let a = BlockHash::from_byte_array([1; 32]);
+    let mut state = State {
+        version: STATE_VERSION,
+        rules: rules.clone(),
+        height: 105,
+        tip: a,
+        blocks: vec![a],
+        history: log,
+        pending: None,
+    };
+    // Successor sale cleared the joined build on both plots.
+    for h in [8, 104] {
+        assert!(state.plot(h).unwrap()["build"].is_null());
+    }
+    // Previous owner's build is rejected; new buyer's build is accepted and world exports successor deed.
+    let old_owner_build = reveal(1, &[104], 10);
+    apply(&mut r, &mut state.history, &old_owner_build);
+    assert!(state.plot(104).unwrap()["build"].is_null());
+
+    let new_owner_build = reveal(2, &[104], 11);
+    apply(&mut r, &mut state.history, &new_owner_build);
+    assert_eq!(
+        state.plot(104).unwrap()["build"],
+        format!("{}i0", new_owner_build.compute_txid())
+    );
+    let world = state.world().unwrap();
+    assert_eq!(
+        world["builds"][0]["deeds"],
+        json!([[104, format!("{deed1}i0")]])
+    );
+    assert_eq!(world["builds"][0]["owner"], owner(2).to_string());
+
+    // Second-generation successor sale must reference deed1 (not original claim104).
+    let list3 = open_list(anchor(&r), 2);
+    apply(&mut r, &mut state.history, &list3);
+    let q2 = quote(13_000).unwrap();
+    let stale_prev_buy = buy_tx(
+        104,
+        4,
+        2,
+        claim104.compute_txid(),
+        list3.compute_txid(),
+        q2.seller_sats,
+        q2.service_sats,
+        3,
+    );
+    apply(&mut r, &mut state.history, &stale_prev_buy);
+    assert_eq!(r.titles[&104].owner, owner(2).script_pubkey());
+
+    let gen2_buy = buy_tx(
+        104,
+        4,
+        2,
+        deed1,
+        list3.compute_txid(),
+        q2.seller_sats,
+        q2.service_sats,
+        4,
+    );
+    apply(&mut r, &mut state.history, &gen2_buy);
+    assert_eq!(r.titles[&104].owner, owner(4).script_pubkey());
+    assert_eq!(r.titles[&104].deed, gen2_buy.compute_txid());
+    assert_eq!(r.titles[&104].paid_sats, 16_900);
+}
+
+#[test]
+fn successor_deed_mempool_candidates_plot_view_and_reorg() {
+    let rules = rules();
+    let mut r = Registry::new(&rules, &[]).unwrap();
+    let mut history = vec![];
+    let claim_tx = claim(104, 1);
+    apply(&mut r, &mut history, &claim_tx);
+    let list2 = open_list(anchor(&r), 1);
+    apply(&mut r, &mut history, &list2);
+
+    // Both competing valid buys are recognized by buy_candidate for mempool scanning.
+    let buy_a = buy_tx(
+        104,
+        2,
+        1,
+        claim_tx.compute_txid(),
+        list2.compute_txid(),
+        12_400,
+        600,
+        1,
+    );
+    let buy_b = buy_tx(
+        104,
+        4,
+        1,
+        claim_tx.compute_txid(),
+        list2.compute_txid(),
+        12_400,
+        600,
+        2,
+    );
+    assert_eq!(
+        r.buy_candidate(&buy_a, |_| Ok(out(7, 20_000))).unwrap(),
+        Some(104)
+    );
+    assert_eq!(
+        r.buy_candidate(&buy_b, |_| Ok(out(7, 20_000))).unwrap(),
+        Some(104)
+    );
+
+    let mut pending_ids = vec![buy_a.compute_txid(), buy_b.compute_txid()];
+    pending_ids.sort_unstable();
+    let a = BlockHash::from_byte_array([1; 32]);
+    let b = BlockHash::from_byte_array([2; 32]);
+    let mut state = State {
+        version: STATE_VERSION,
+        rules: rules.clone(),
+        height: 105,
+        tip: a,
+        blocks: vec![a],
+        history,
+        pending: Some(BTreeMap::from([(104, pending_ids.clone())])),
+    };
+
+    // Plot command exposes open_sale=true and pending purchase candidates without changing status from "listed".
+    let view = state.plot(104).unwrap();
+    assert_eq!(view["status"], "listed");
+    assert_eq!(view["open_sale"], true);
+    assert_eq!(view["owner"], owner(1).to_string());
+    assert_eq!(view["candidates"], json!(pending_ids));
+    assert_eq!(view["mempool_checked"], true);
+
+    // v1 BL1L listing exposes open_sale=false and does not expose pending purchase candidates.
+    {
+        let mut r_v1 = Registry::new(&rules, &[]).unwrap();
+        let mut h_v1 = vec![];
+        apply(&mut r_v1, &mut h_v1, &claim(104, 1));
+        let v1_list = action(anchor(&r_v1), b'L', vec![out(1, 546)]);
+        apply(&mut r_v1, &mut h_v1, &v1_list);
+        assert_eq!(
+            r_v1.buy_candidate(&buy_a, |_| Ok(out(7, 20_000))).unwrap(),
+            None
+        );
+        let v1_state = State {
+            version: STATE_VERSION,
+            rules: rules.clone(),
+            height: 105,
+            tip: a,
+            blocks: vec![a],
+            history: h_v1,
+            pending: Some(BTreeMap::from([(104, pending_ids.clone())])),
+        };
+        let v1_view = v1_state.plot(104).unwrap();
+        assert_eq!(v1_view["status"], "listed");
+        assert_eq!(v1_view["open_sale"], false);
+        assert!(v1_view["candidates"].is_null());
+    }
+
+    // Serde default: a Title JSON omitting open_sale deserializes with open_sale=false.
+    let legacy_title: land::Title = serde_json::from_value(json!({
+        "deed": claim_tx.compute_txid(),
+        "owner": owner(1).script_pubkey(),
+        "paid_sats": 10_000,
+        "listed": true,
+        "anchor": anchor(&r),
+    }))
+    .unwrap();
+    assert!(!legacy_title.open_sale);
+
+    // Confirm buy_a in block 106, then reorg back to 105: restores open_sale listing and clears pending.
+    r.index(106, 1, &buy_a, |_| Ok(out(7, 20_000)), &mut state.history)
+        .unwrap();
+    state.height = 106;
+    state.tip = b;
+    state.blocks.push(b);
+    let sold = state.plot(104).unwrap();
+    assert_eq!(sold["status"], "owned");
+    assert_eq!(sold["open_sale"], false);
+    assert_eq!(sold["owner"], owner(2).to_string());
+    assert_eq!(sold["deed"], format!("{}i0", buy_a.compute_txid()));
+    assert!(sold["candidates"].is_null());
+
+    state
+        .truncate_fork(106, |h| {
+            Ok(if h == 105 {
+                a
+            } else {
+                BlockHash::from_byte_array([3; 32])
+            })
+        })
+        .unwrap();
+    let restored = state.plot(104).unwrap();
+    assert_eq!(restored["status"], "listed");
+    assert_eq!(restored["open_sale"], true);
+    assert_eq!(restored["owner"], owner(1).to_string());
+    assert_eq!(restored["deed"], format!("{}i0", claim_tx.compute_txid()));
+    assert!(state.pending.is_none());
+}
