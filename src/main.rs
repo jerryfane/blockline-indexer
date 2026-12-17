@@ -16,7 +16,7 @@ use std::{
     path::Path,
 };
 
-const STATE_VERSION: u32 = 5;
+const STATE_VERSION: u32 = 6;
 const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer world STATE.json\nblockline-indexer quote PREVIOUS_SATS";
 
 #[derive(Serialize, Deserialize)]
@@ -112,7 +112,14 @@ impl State {
         if scan_pool {
             let mut candidates: BTreeMap<u32, Vec<Txid>> = BTreeMap::new();
             for tx in core.mempool()? {
-                if let Some(plot) = registry.candidate(tip + 1, &tx, |out| core.previous(out))? {
+                let plot = if let Some(plot) =
+                    registry.candidate(tip + 1, &tx, |out| core.previous(out))?
+                {
+                    Some(plot)
+                } else {
+                    registry.buy_candidate(&tx, |out| core.previous(out))?
+                };
+                if let Some(plot) = plot {
                     candidates.entry(plot).or_default().push(tx.compute_txid());
                 }
             }
@@ -201,6 +208,7 @@ impl State {
             record["deed"] = json!(format!("{}i0", t.deed));
             record["paid_sats"] = json!(t.paid_sats);
             record["anchor"] = json!(t.anchor);
+            record["open_sale"] = json!(t.open_sale);
             if t.anchor.is_none() {
                 "frozen"
             } else {
@@ -208,6 +216,16 @@ impl State {
                     json!(Address::from_script(&t.owner, self.rules.network)?.to_string());
                 record["next_sale"] = json!(quote(t.paid_sats));
                 if t.listed {
+                    if t.open_sale {
+                        if let Some(ids) = self
+                            .pending
+                            .as_ref()
+                            .and_then(|pool| pool.get(&plot))
+                            .filter(|ids| !ids.is_empty())
+                        {
+                            record["candidates"] = json!(ids);
+                        }
+                    }
                     "listed"
                 } else {
                     "owned"
