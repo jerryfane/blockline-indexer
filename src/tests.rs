@@ -889,27 +889,74 @@ fn successor_deed_mempool_candidates_plot_view_and_reorg() {
     assert!(state.pending.is_none());
 }
 
-// bitcoin-cli stub at height 106 (blocks a, b); with `advance`, block 107 is
-// mined on top of b while the mempool is being read.
-fn tip_advance_sync(scan_pool: bool, advance: bool) -> (Result<()>, State) {
+#[derive(Clone, Copy, Debug)]
+enum Mined {
+    Never,
+    // Block 107 arrives right after sync reads the tip, before the mempool read.
+    WhileIndexing,
+    // Block 107 arrives while the mempool is being read.
+    DuringMempoolRead,
+}
+
+// bitcoin-cli stub at height 106 (blocks a, b); block 107 (on top of b) is mined at `mined`.
+fn tip_advance_sync(scan_pool: bool, mined: Mined) -> (Result<()>, State) {
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::{Block, CompactTarget, Sequence, TxMerkleNode};
     use std::os::unix::fs::PermissionsExt;
     let a = BlockHash::from_byte_array([1; 32]);
     let b = BlockHash::from_byte_array([2; 32]);
+    let coinbase = Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::from_bytes(vec![1, 107]),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![out(1, 0)],
+    };
+    let mut block = Block {
+        header: Header {
+            version: BlockVersion::ONE,
+            prev_blockhash: b,
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        },
+        txdata: vec![coinbase],
+    };
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    let c = block.block_hash();
     let dir = std::env::temp_dir().join(format!(
-        "blockline-tip-advance-{}-{scan_pool}-{advance}",
+        "blockline-tip-advance-{}-{scan_pool}-{mined:?}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
-    let mined = dir.join("mined");
-    let mark = if advance { format!("touch '{}'", mined.display()) } else { ":".into() };
+    let flag = dir.join("mined");
+    let f = flag.display();
+    let (count, pool) = match mined {
+        Mined::Never => ("echo 106".to_string(), ":".to_string()),
+        Mined::WhileIndexing => (
+            format!("if [ -e '{f}' ]; then echo 107; else touch '{f}'; echo 106; fi"),
+            ":".to_string(),
+        ),
+        Mined::DuringMempoolRead => (
+            format!("if [ -e '{f}' ]; then echo 107; else echo 106; fi"),
+            format!("touch '{f}'"),
+        ),
+    };
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n\
-         getblockcount) if [ -e '{m}' ]; then echo 107; else echo 106; fi ;;\n\
-         getblockhash) case \"$2\" in 105) echo {a} ;; 106) echo {b} ;; *) exit 1 ;; esac ;;\n\
-         getrawmempool) {mark}; echo '[]' ;;\n\
+         getblockcount) {count} ;;\n\
+         getblockhash) case \"$2\" in 105) echo {a} ;; 106) echo {b} ;; 107) echo {c} ;; *) exit 1 ;; esac ;;\n\
+         getblock) echo {hex} ;;\n\
+         getrawmempool) {pool}; echo '[]' ;;\n\
          *) exit 1 ;;\nesac\n",
-        m = mined.display()
+        hex = serialize_hex(&block)
     );
     let cli = dir.join("bitcoin-cli");
     fs::write(&cli, script).unwrap();
@@ -930,16 +977,26 @@ fn tip_advance_sync(scan_pool: bool, advance: bool) -> (Result<()>, State) {
 
 #[test]
 fn mempool_scan_is_discarded_when_a_block_lands_on_the_tip() {
-    let (result, _) = tip_advance_sync(true, true);
+    let (result, _) = tip_advance_sync(true, Mined::DuringMempoolRead);
     let err = result.expect_err("height 106 must not be saved with height 107's mempool");
     assert!(err.to_string().contains("chain changed during sync"));
 
-    let (result, state) = tip_advance_sync(true, false);
+    let (result, state) = tip_advance_sync(true, Mined::Never);
     result.unwrap();
     assert_eq!((state.height, state.pending), (106, Some(BTreeMap::new())));
 
     // Without a mempool view, the blocks up to 106 are still a consistent checkpoint.
-    let (result, state) = tip_advance_sync(false, true);
+    let (result, state) = tip_advance_sync(false, Mined::DuringMempoolRead);
     result.unwrap();
     assert_eq!((state.height, state.pending), (106, None));
+}
+
+#[test]
+fn block_mined_before_the_mempool_read_is_indexed_not_discarded() {
+    let (result, state) = tip_advance_sync(true, Mined::WhileIndexing);
+    result.expect("a block mined while indexing must be caught up, not fail the sync");
+    assert_eq!(state.height, 107);
+    assert_eq!(state.blocks.len(), 3);
+    assert_eq!(state.tip, state.blocks[2]);
+    assert_eq!(state.pending, Some(BTreeMap::new()));
 }
