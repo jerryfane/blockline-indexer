@@ -128,8 +128,12 @@ impl State {
             }
             self.pending = Some(candidates);
         }
+        // A block mined on top of `tip` keeps `hash(tip)` but removes its
+        // transactions from the mempool, so a mempool view also needs the same tip.
         ensure!(
-            self.blocks.last().is_none_or(|hash| *hash == target) && core.hash(tip)? == target,
+            self.blocks.last().is_none_or(|hash| *hash == target)
+                && core.hash(tip)? == target
+                && (!scan_pool || core.tip()? == tip),
             "chain changed during sync; discard attempt and retry"
         );
         self.height = tip;
