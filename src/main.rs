@@ -84,12 +84,23 @@ impl State {
     }
 
     fn sync(&mut self, core: &Core, scan_pool: bool) -> Result<()> {
-        let tip = core.tip()?;
-        let target = core.hash(tip)?;
+        let mut tip = core.tip()?;
+        let mut target = core.hash(tip)?;
         self.truncate_fork(tip, |h| core.hash(h))?;
         let mut registry = Registry::new(&self.rules, &self.history)?;
-        let start = self.rules.epochs[0].height + self.blocks.len() as u32;
-        for height in start..=tip {
+        let mut height = self.rules.epochs[0].height + self.blocks.len() as u32;
+        loop {
+            if height > tip {
+                // Blocks mined while indexing are indexed too, so the mempool is read at the
+                // current tip; only a block landing during the mempool read discards the attempt.
+                let now = if scan_pool { core.tip()? } else { tip };
+                if now == tip {
+                    break;
+                }
+                tip = now;
+                target = core.hash(tip)?;
+                continue;
+            }
             let hash = core.hash(height)?;
             let block = core.block(hash)?;
             if let Some(last) = self.blocks.last() {
@@ -108,6 +119,7 @@ impl State {
                 )?;
             }
             self.blocks.push(hash);
+            height += 1;
         }
         if scan_pool {
             let mut candidates: BTreeMap<u32, Vec<Txid>> = BTreeMap::new();
@@ -128,8 +140,8 @@ impl State {
             }
             self.pending = Some(candidates);
         }
-        // A block mined on top of `tip` keeps `hash(tip)` but removes its
-        // transactions from the mempool, so a mempool view also needs the same tip.
+        // A block mined on top of `tip` during the mempool read keeps `hash(tip)` but removes
+        // its transactions from the mempool, so a mempool view also needs the same tip.
         ensure!(
             self.blocks.last().is_none_or(|hash| *hash == target)
                 && core.hash(tip)? == target
