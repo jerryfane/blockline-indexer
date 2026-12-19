@@ -888,3 +888,58 @@ fn successor_deed_mempool_candidates_plot_view_and_reorg() {
     assert_eq!(restored["deed"], format!("{}i0", claim_tx.compute_txid()));
     assert!(state.pending.is_none());
 }
+
+// bitcoin-cli stub at height 106 (blocks a, b); with `advance`, block 107 is
+// mined on top of b while the mempool is being read.
+fn tip_advance_sync(scan_pool: bool, advance: bool) -> (Result<()>, State) {
+    use std::os::unix::fs::PermissionsExt;
+    let a = BlockHash::from_byte_array([1; 32]);
+    let b = BlockHash::from_byte_array([2; 32]);
+    let dir = std::env::temp_dir().join(format!(
+        "blockline-tip-advance-{}-{scan_pool}-{advance}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let mined = dir.join("mined");
+    let mark = if advance { format!("touch '{}'", mined.display()) } else { ":".into() };
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n\
+         getblockcount) if [ -e '{m}' ]; then echo 107; else echo 106; fi ;;\n\
+         getblockhash) case \"$2\" in 105) echo {a} ;; 106) echo {b} ;; *) exit 1 ;; esac ;;\n\
+         getrawmempool) {mark}; echo '[]' ;;\n\
+         *) exit 1 ;;\nesac\n",
+        m = mined.display()
+    );
+    let cli = dir.join("bitcoin-cli");
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut state = State {
+        version: STATE_VERSION,
+        rules: rules(),
+        height: 106,
+        tip: b,
+        blocks: vec![a, b],
+        history: vec![],
+        pending: None,
+    };
+    let result = state.sync(&Core::new(cli, vec![]).unwrap(), scan_pool);
+    fs::remove_dir_all(&dir).unwrap();
+    (result, state)
+}
+
+#[test]
+fn mempool_scan_is_discarded_when_a_block_lands_on_the_tip() {
+    let (result, _) = tip_advance_sync(true, true);
+    let err = result.expect_err("height 106 must not be saved with height 107's mempool");
+    assert!(err.to_string().contains("chain changed during sync"));
+
+    let (result, state) = tip_advance_sync(true, false);
+    result.unwrap();
+    assert_eq!((state.height, state.pending), (106, Some(BTreeMap::new())));
+
+    // Without a mempool view, the blocks up to 106 are still a consistent checkpoint.
+    let (result, state) = tip_advance_sync(false, true);
+    result.unwrap();
+    assert_eq!((state.height, state.pending), (106, None));
+}
