@@ -105,7 +105,7 @@ blockline-indexer quote LAST_PAID_SATS
 
 Plot `h` is keyed by **height**, not block hash. The [v24 survey](plots.bin) fixes **1,188,112 buildable plots** across heights `0..=2,100,000`. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 6); this format adds `BL2L` open listings and v2 successor-deed purchases alongside the v24 survey and build reveals.
+A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 7); this format accepts v2 successor-deed purchases signed by a one-time key.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
@@ -222,7 +222,7 @@ When an owner lists a plot with `BL2L`, any buyer can purchase it at the fixed r
 <summary><strong>Exact successor-deed purchase format</strong></summary>
 
 - The body is canonical ASCII with lowercase 64-hex transaction IDs, matching the plot height, current deed inscription (`<deed>i0`), and current `BL2L` listing anchor (`<listing_txid>:0`). No leading zeroes, whitespace, extra fields or trailing newline.
-- One P2TR commit input (never spending a live title), empty `scriptSig`, and three witness items: a 64-byte default-sighash Schnorr signature, the same tapscript form as `build` (using the buyer's destination P2TR output key for `OP_CHECKSIG` and one canonical `OP_PUSHDATA1` body push), and a 33-byte control block (`0xc0`/`0xc1`, no annex).
+- One P2TR commit input (never spending a live title), empty `scriptSig`, and three witness items: a 64-byte default-sighash Schnorr signature, the same tapscript form as `build` (with one canonical `OP_PUSHDATA1` body push, and any valid x-only key for `OP_CHECKSIG`: like a claim, a purchase may be signed by a one-time key, so the buyer's wallet only signs the commit), and a 33-byte control block (`0xc0`/`0xc1`, no annex).
 - Exactly three outputs, in order (no change output):
 
 | Index | Destination | Value |
