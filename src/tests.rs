@@ -481,8 +481,9 @@ fn buy_tx(
     service_sats: u64,
     nonce: u32,
 ) -> Transaction {
-    let buyer_spk = owner(buyer).script_pubkey();
-    let key: [u8; 32] = buyer_spk.as_bytes()[2..].try_into().unwrap();
+    // Signed by a one-time key, never the buyer's.
+    let signer = owner(9).script_pubkey();
+    let key: [u8; 32] = signer.as_bytes()[2..].try_into().unwrap();
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,

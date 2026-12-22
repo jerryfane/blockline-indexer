@@ -100,9 +100,8 @@ pub fn claim(tx: &Transaction) -> Option<u32> {
     parse_claim_script(script)
 }
 
-// Both builds and purchases must be signed by the key receiving output 0,
-// not just the internal key of an unrelated inscription commit.
-fn signed_envelope(tx: &Transaction, outputs: usize) -> Option<&[u8]> {
+// The key that signs the reveal, and the body pushes it commits to.
+fn envelope(tx: &Transaction, outputs: usize) -> Option<(&[u8], &[u8])> {
     if tx.output.len() != outputs {
         return None;
     }
@@ -122,19 +121,23 @@ fn signed_envelope(tx: &Transaction, outputs: usize) -> Option<&[u8]> {
         return None;
     };
     let (key, rest) = rest.split_at_checked(32)?;
-    if tx.output[0].value.to_sat() != crate::land::POSTAGE
-        || !tx.output[0].script_pubkey.is_p2tr()
-        || &tx.output[0].script_pubkey.as_bytes()[2..] != key
+    if tx.output[0].value.to_sat() != crate::land::POSTAGE || !tx.output[0].script_pubkey.is_p2tr()
     {
         return None;
     }
     XOnlyPublicKey::from_slice(key).ok()?;
-    rest.strip_prefix(ENVELOPE_HEADER_AFTER_PUBKEY)?
-        .strip_suffix(&[OP_ENDIF])
+    let pushes = rest
+        .strip_prefix(ENVELOPE_HEADER_AFTER_PUBKEY)?
+        .strip_suffix(&[OP_ENDIF])?;
+    Some((key, pushes))
 }
 
 pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
-    let mut pushes = signed_envelope(tx, 1)?;
+    let (key, mut pushes) = envelope(tx, 1)?;
+    // Only the owner may change a plot: their key signs, not a one-time key.
+    if &tx.output[0].script_pubkey.as_bytes()[2..] != key {
+        return None;
+    }
     const MAX: usize = 48 * 1024 + 256;
     if pushes.len() > MAX + MAX.div_ceil(520) * 3 {
         return None;
@@ -163,8 +166,9 @@ pub fn build(tx: &Transaction) -> Option<crate::land::Build> {
     crate::land::Build::parse(body)
 }
 
+// Paying is the buyer's consent, so any key may sign, as in a claim.
 pub fn buy(tx: &Transaction) -> Option<Buy> {
-    let [0x4c, len, body @ ..] = signed_envelope(tx, 3)? else {
+    let (_, [0x4c, len, body @ ..]) = envelope(tx, 3)? else {
         return None;
     };
     if body.len() != usize::from(*len)
@@ -917,7 +921,7 @@ mod tests {
         );
         assert!(buy(&base_tx).is_some());
 
-        // Input / output count, postage, key match, scriptSig, witness checks.
+        // Input / output count, postage, recipient, scriptSig, witness checks.
         let mut no_in = base_tx.clone();
         no_in.input.clear();
         assert_eq!(buy(&no_in), None);
@@ -950,11 +954,16 @@ mod tests {
         bad_postage.output[0].value = Amount::from_sat(547);
         assert_eq!(buy(&bad_postage), None);
 
-        let mut mismatched_key = base_tx.clone();
+        // A one-time key may sign for a buyer who receives the deed elsewhere.
+        let mut one_time_key = base_tx.clone();
         let mut other_key = TEST_XONLY_PUBKEY;
         other_key[0] ^= 1;
-        mismatched_key.output[0].script_pubkey = p2tr_spk(&other_key);
-        assert_eq!(buy(&mismatched_key), None);
+        one_time_key.output[0].script_pubkey = p2tr_spk(&other_key);
+        assert_eq!(buy(&one_time_key), buy(&base_tx));
+
+        let mut not_taproot = base_tx.clone();
+        not_taproot.output[0].script_pubkey = ScriptBuf::new();
+        assert_eq!(buy(&not_taproot), None);
 
         let mut bad_pk_script = valid_script.clone();
         bad_pk_script[1..33].fill(0xff);
@@ -1078,13 +1087,16 @@ mod tests {
         }
 
         // Seeded single-byte mutations across every header/envelope/push/endif byte.
+        // The signing key is free, so its 32 bytes are left out.
         let mut seed = 0x5eed_cafeu32;
         for _ in 0..256 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let mut mutated = valid_script.clone();
-            let header_and_push = SCRIPT_HEADER_LEN + 2;
             let idx = if seed & 1 == 0 {
-                (seed as usize >> 1) % header_and_push
+                match (seed as usize >> 1) % (SCRIPT_HEADER_LEN + 2 - 32) {
+                    0 => 0,
+                    i => i + 32,
+                }
             } else {
                 mutated.len() - 1
             };
