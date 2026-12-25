@@ -288,6 +288,27 @@ fn invalid_spends_never_transfer_rights_or_reopen_claims() {
     }
 }
 
+#[test]
+fn a_monument_can_never_be_claimed() {
+    let rules = rules();
+    let registry = Registry::new(&rules, &[]).unwrap();
+    // Correctly paid claims, so only the map can refuse them.
+    let candidate = |plot| {
+        let mut tx = claim(plot, 1);
+        tx.output[1] = out(3, 22_500);
+        registry
+            .candidate(2_000_000, &tx, |_| Ok(out(7, 25_000)))
+            .unwrap()
+    };
+    for plot in [
+        170, 57_043, 74_638, 173_805, 210_000, 225_430, 420_000, 478_558, 481_824, 630_000,
+        709_632, 767_430, 774_628, 840_000, 1_050_000, 1_890_000,
+    ] {
+        assert_eq!(candidate(plot), None, "{plot}");
+    }
+    assert_eq!(candidate(57_044), Some(57_044));
+}
+
 fn reveal(owner_id: u8, plots: &[u32], sequence: u32) -> Transaction {
     let output = out(owner_id, 546);
     let mut tx = claim(104, owner_id);
