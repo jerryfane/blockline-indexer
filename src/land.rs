@@ -1,18 +1,66 @@
 use crate::wire::{self, Action};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use bitcoin::{
     secp256k1::XOnlyPublicKey, Address, Network, OutPoint, Script, ScriptBuf, Transaction, TxOut,
     Txid,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 const MAX_SATS: u64 = 21_000_000 * 100_000_000;
 pub const POSTAGE: u64 = 546;
 const MAP: &[u8; 262501] = include_bytes!("../plots.bin");
+const CANONICAL_TERRACES_JSON: &str = include_str!("../terraces.json");
+const MONUMENTS: &[u32] = &[
+    0, 170, 57_043, 74_638, 173_805, 225_430, 478_558, 481_824, 709_632, 767_430, 774_628,
+];
 
 pub fn buildable(plot: u32) -> bool {
     plot <= 2_100_000 && MAP[plot as usize / 8] & (1 << (plot % 8)) != 0
+}
+
+fn is_monument_or_halving(plot: u32) -> bool {
+    plot % 210_000 == 0 || MONUMENTS.contains(&plot)
+}
+
+pub fn validate_terrace_heights(terraces: &[u32]) -> Result<()> {
+    let mut prev: Option<u32> = None;
+    for &plot in terraces {
+        if let Some(last) = prev {
+            ensure!(
+                plot > last,
+                "terraces must be strictly ascending without duplicates"
+            );
+        }
+        ensure!(plot <= 2_100_000, "terrace plot {plot} outside map range");
+        ensure!(
+            !is_monument_or_halving(plot),
+            "terrace plot {plot} is a protected monument or halving beacon"
+        );
+        ensure!(
+            !buildable(plot),
+            "terrace plot {plot} is already buildable in plots.bin"
+        );
+        prev = Some(plot);
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_canonical_terraces(raw: &str) -> Result<Vec<u32>> {
+    let list: Vec<u32> = serde_json::from_str(raw).context("invalid canonical terraces.json")?;
+    validate_terrace_heights(&list).context("invalid canonical terraces.json")?;
+    Ok(list)
+}
+
+pub fn canonical_terraces() -> Result<&'static [u32]> {
+    static CANONICAL: OnceLock<std::result::Result<Vec<u32>, String>> = OnceLock::new();
+    match CANONICAL.get_or_init(|| {
+        parse_canonical_terraces(CANONICAL_TERRACES_JSON).map_err(|e| format!("{e:#}"))
+    }) {
+        Ok(list) => Ok(list.as_slice()),
+        Err(msg) => bail!("{msg}"),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -37,6 +85,10 @@ pub struct Rules {
     pub network: Network,
     pub treasury: String,
     pub epochs: Vec<Epoch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terraces: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrace_height: Option<u32>,
 }
 
 impl Rules {
@@ -61,11 +113,46 @@ impl Rules {
             last = epoch.height;
         }
         ensure!(last != 0, "missing price schedule");
+        if self.terraces.is_empty() {
+            ensure!(
+                self.terrace_height.is_none(),
+                "terrace_height requires a non-empty terraces list"
+            );
+        } else {
+            let activation = self
+                .terrace_height
+                .context("non-empty terraces list requires explicit terrace_height")?;
+            ensure!(
+                activation >= self.epochs[0].height,
+                "terrace_height must be at or after the first mint epoch"
+            );
+            validate_terrace_heights(&self.terraces)?;
+            let canonical = canonical_terraces()?;
+            ensure!(
+                self.terraces.as_slice() == canonical,
+                "terraces must match the canonical approved list"
+            );
+        }
         Ok(script)
     }
 
     pub fn epoch(&self, height: u32) -> Option<&Epoch> {
         self.epochs.iter().rev().find(|e| e.height <= height)
+    }
+
+    pub fn terraces_active_at(&self, height: u32) -> bool {
+        !self.terraces.is_empty()
+            && self
+                .terrace_height
+                .is_some_and(|activation| height >= activation)
+    }
+
+    pub fn is_terrace_at(&self, plot: u32, height: u32) -> bool {
+        self.terraces_active_at(height) && self.terraces.binary_search(&plot).is_ok()
+    }
+
+    pub fn buildable_at(&self, plot: u32, height: u32) -> bool {
+        buildable(plot) || self.is_terrace_at(plot, height)
     }
 }
 
@@ -238,7 +325,7 @@ impl<'a> Registry<'a> {
             return Ok(None);
         };
         if plot >= height
-            || !buildable(plot)
+            || !self.rules.buildable_at(plot, height)
             || self.titles.contains_key(&plot)
             || self.live.contains_key(&tx.input[0].previous_output)
             || tx.output.len() != 2

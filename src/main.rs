@@ -5,7 +5,7 @@ mod wire;
 use anyhow::{bail, ensure, Context, Result};
 use bitcoin::{blockdata::constants::genesis_block, Address, BlockHash, Txid};
 use core::Core;
-use land::{buildable, quote, Event, Registry, Rules};
+use land::{quote, Event, Registry, Rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -201,11 +201,16 @@ impl State {
                 "owner":Address::from_script(&event.title.owner,self.rules.network)?.to_string()
             }));
         }
-        Ok(json!({
+        let mut world = json!({
             "protocol":"blockline-world/1","network":self.rules.network,
             "height":self.height,"tip":self.tip,"treasury":self.rules.treasury,
             "claimed":registry.titles.keys().collect::<Vec<_>>(),"builds":builds
-        }))
+        });
+        let next_height = self.height.saturating_add(1);
+        if self.rules.terraces_active_at(next_height) && self.rules.epoch(next_height).is_some() {
+            world["terraces"] = json!(self.rules.terraces);
+        }
+        Ok(world)
     }
 
     fn plot(&self, plot: u32) -> Result<Value> {
@@ -215,9 +220,10 @@ impl State {
             .filter(|e| e.plot == plot && e.build.is_none())
             .collect();
         let mut record = json!({"plot":plot,"height":self.height,"tip":self.tip,"network":self.rules.network,"history":history,"mempool_checked":self.pending.is_some()});
+        let next_height = self.height.saturating_add(1);
         let status = if plot > self.height {
             "unformed"
-        } else if !buildable(plot) {
+        } else if !self.rules.buildable_at(plot, next_height) {
             "protected"
         } else if let Some(event) = history.last() {
             let t = &event.title;
