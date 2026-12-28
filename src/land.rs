@@ -95,7 +95,11 @@ impl Rules {
     pub fn validate(&self) -> Result<ScriptBuf> {
         let address: Address<_> = self.treasury.parse().context("invalid treasury address")?;
         let script = address.require_network(self.network)?.script_pubkey();
-        ensure!(taproot(&script), "treasury must be a valid P2TR address");
+        // The treasury only receives payments. Title and commit outputs remain Taproot.
+        ensure!(
+            taproot(&script) || (self.network == Network::Bitcoin && script.is_p2sh()),
+            "treasury must be P2TR or, on Bitcoin mainnet, P2SH"
+        );
         let mut last = 0;
         for epoch in &self.epochs {
             ensure!(
