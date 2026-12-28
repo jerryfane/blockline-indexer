@@ -1,5 +1,5 @@
 use super::*;
-use crate::land::{Epoch, Kind, Quote};
+use crate::land::{buildable, Epoch, Kind, Quote};
 use bitcoin::{
     absolute::LockTime,
     hashes::Hash,
@@ -29,6 +29,8 @@ fn rules() -> Rules {
                 btc_usd: 80_000,
             },
         ],
+        terraces: vec![],
+        terrace_height: None,
     }
 }
 fn out(n: u8, sats: u64) -> TxOut {
@@ -1021,4 +1023,299 @@ fn block_mined_before_the_mempool_read_is_indexed_not_discarded() {
     assert_eq!(state.blocks.len(), 3);
     assert_eq!(state.tip, state.blocks[2]);
     assert_eq!(state.pending, Some(BTreeMap::new()));
+}
+
+#[test]
+fn canonical_terraces_list_is_valid_and_disjoint_from_plots_and_monuments() {
+    let canonical = land::canonical_terraces().expect("compiled terraces.json must be valid");
+    assert!(
+        !canonical.is_empty(),
+        "compiled terraces.json must not be empty"
+    );
+    assert!(canonical.windows(2).all(|w| w[0] < w[1]));
+    for &plot in canonical {
+        assert!(plot <= 2_100_000, "plot {plot} out of range");
+        assert!(!buildable(plot), "plot {plot} duplicates plots.bin");
+        assert!(plot % 210_000 != 0, "plot {plot} is a halving beacon");
+    }
+
+    for bad in [
+        "[43, 27]",
+        "[27, 27]",
+        "[104]",
+        "[0]",
+        "[170]",
+        "[57043]",
+        "[210000]",
+        "[840000]",
+        "[2100001]",
+        r#"["27"]"#,
+        "[27.5]",
+        "{}",
+    ] {
+        assert!(
+            land::parse_canonical_terraces(bad).is_err(),
+            "expected canonical parser to reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn terrace_rules_validation_rejects_inconsistent_and_unapproved_configs() {
+    let canonical = land::canonical_terraces().unwrap().to_vec();
+    let base = rules();
+    base.validate().unwrap();
+
+    // Omitting terraces and terrace_height in JSON defaults to empty/None.
+    let legacy_json = json!({
+        "network": "regtest",
+        "treasury": owner(3).to_string(),
+        "epochs": [{ "height": 105, "mint_sats": 10_000, "btc_usd": 100_000 }],
+    });
+    let parsed: Rules = serde_json::from_value(legacy_json).unwrap();
+    assert!(parsed.terraces.is_empty());
+    assert_eq!(parsed.terrace_height, None);
+    parsed.validate().unwrap();
+
+    // Empty terraces with terrace_height set is rejected.
+    let mut empty_with_height = base.clone();
+    empty_with_height.terrace_height = Some(105);
+    assert!(empty_with_height.validate().is_err());
+
+    // Non-empty terraces without terrace_height is rejected.
+    let mut missing_height = base.clone();
+    missing_height.terraces = canonical.clone();
+    assert!(missing_height.validate().is_err());
+
+    // Activation height before first epoch is rejected.
+    let mut early_height = base.clone();
+    early_height.terraces = canonical.clone();
+    early_height.terrace_height = Some(104);
+    assert!(early_height.validate().is_err());
+
+    // Zero activation height is rejected.
+    let mut zero_height = base.clone();
+    zero_height.terraces = canonical.clone();
+    zero_height.terrace_height = Some(0);
+    assert!(zero_height.validate().is_err());
+
+    // Unsorted, duplicate, already-buildable, monument, halving, and mismatched lists are rejected.
+    let mut valid_with_terraces = base.clone();
+    valid_with_terraces.terraces = canonical.clone();
+    valid_with_terraces.terrace_height = Some(110);
+    valid_with_terraces.validate().unwrap();
+
+    let mut invalid_lists: Vec<Vec<u32>> = vec![
+        vec![canonical[0], canonical[0]],
+        vec![104],
+        vec![170],
+        vec![210_000],
+        vec![2_100_001],
+    ];
+    if canonical.len() >= 2 {
+        let mut reversed = canonical.clone();
+        reversed.reverse();
+        invalid_lists.push(reversed);
+        invalid_lists.push(vec![canonical[0]]);
+    }
+    let unapproved_protected = (1..2_100_000)
+        .find(|&p| !buildable(p) && p % 210_000 != 0 && !canonical.contains(&p))
+        .unwrap();
+    let mut with_extra = canonical.clone();
+    with_extra.push(unapproved_protected);
+    with_extra.sort_unstable();
+    invalid_lists.push(with_extra);
+
+    for bad_list in invalid_lists {
+        let mut bad = valid_with_terraces.clone();
+        bad.terraces = bad_list.clone();
+        assert!(
+            bad.validate().is_err(),
+            "expected rules.validate to reject terraces {bad_list:?}"
+        );
+    }
+}
+
+#[test]
+fn terraces_activate_at_height_without_retroactive_claims_and_preserve_existing_titles() {
+    let canonical = land::canonical_terraces().unwrap().to_vec();
+    let t0 = canonical[0];
+    let first_epoch = t0.max(105) + 1;
+    let activation = first_epoch + 5;
+    let terrace_rules = Rules {
+        network: Network::Regtest,
+        treasury: owner(3).to_string(),
+        epochs: vec![Epoch {
+            height: first_epoch,
+            mint_sats: 10_000,
+            btc_usd: 100_000,
+        }],
+        terraces: canonical,
+        terrace_height: Some(activation),
+    };
+    terrace_rules.validate().unwrap();
+
+    let mut r = Registry::new(&terrace_rules, &[]).unwrap();
+    let mut history = vec![];
+
+    // Existing plots.bin land works before activation.
+    let ordinary_claim = claim(104, 1);
+    r.index(
+        first_epoch,
+        1,
+        &ordinary_claim,
+        |_| Ok(out(7, 15_000)),
+        &mut history,
+    )
+    .unwrap();
+    assert_eq!(r.titles[&104].owner, owner(1).script_pubkey());
+
+    // Terrace plot cannot be claimed before activation (no retroactive land).
+    let early_terrace_claim = claim(t0, 2);
+    assert_eq!(
+        r.candidate(activation - 1, &early_terrace_claim, |_| Ok(out(7, 15_000)))
+            .unwrap(),
+        None
+    );
+    r.index(
+        activation - 1,
+        1,
+        &early_terrace_claim,
+        |_| Ok(out(7, 15_000)),
+        &mut history,
+    )
+    .unwrap();
+    assert!(!r.titles.contains_key(&t0));
+
+    // At activation height, terrace plot becomes claimable.
+    let active_terrace_claim = claim(t0, 4);
+    assert_eq!(
+        r.candidate(activation, &active_terrace_claim, |_| Ok(out(7, 15_000)))
+            .unwrap(),
+        Some(t0)
+    );
+    r.index(
+        activation,
+        1,
+        &active_terrace_claim,
+        |_| Ok(out(7, 15_000)),
+        &mut history,
+    )
+    .unwrap();
+    assert_eq!(r.titles[&t0].owner, owner(4).script_pubkey());
+    assert_eq!(r.titles[&t0].deed, active_terrace_claim.compute_txid());
+
+    // Duplicate claim on the terrace plot is rejected; existing title on 104 is untouched.
+    r.index(
+        activation,
+        2,
+        &early_terrace_claim,
+        |_| Ok(out(7, 15_000)),
+        &mut history,
+    )
+    .unwrap();
+    assert_eq!(r.titles[&t0].owner, owner(4).script_pubkey());
+    assert_eq!(r.titles[&104].owner, owner(1).script_pubkey());
+
+    // Monuments and halvings remain unclaimable even after terrace activation.
+    for protected in [0, 170, 57_043, 210_000] {
+        let tx = claim(protected, 2);
+        assert_eq!(
+            r.candidate(activation.max(210_001), &tx, |_| Ok(out(7, 15_000)))
+                .unwrap(),
+            None
+        );
+    }
+
+    // Deterministic replay from history reproduces identical registry state.
+    let replayed = Registry::new(&terrace_rules, &history).unwrap();
+    assert_eq!(replayed.titles, r.titles);
+}
+
+#[test]
+fn world_and_plot_emit_terraces_only_when_next_block_payment_is_safe_and_migrate_cleanly() {
+    let canonical = land::canonical_terraces().unwrap().to_vec();
+    let t0 = canonical[0];
+    let first_epoch = t0.max(105) + 1;
+    let activation = first_epoch + 3;
+    let a = BlockHash::from_byte_array([1; 32]);
+    let b = BlockHash::from_byte_array([2; 32]);
+    let c = BlockHash::from_byte_array([3; 32]);
+    let d = BlockHash::from_byte_array([4; 32]);
+
+    // Legacy v7 snapshot JSON (without terraces/terrace_height in rules) loads cleanly.
+    let dir = std::env::temp_dir().join(format!("blockline-terrace-mig-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let legacy_path = dir.join("legacy-v7.json");
+    let legacy_state = json!({
+        "version": STATE_VERSION,
+        "rules": {
+            "network": "regtest",
+            "treasury": owner(3).to_string(),
+            "epochs": [{ "height": first_epoch, "mint_sats": 10_000, "btc_usd": 100_000 }]
+        },
+        "height": first_epoch,
+        "tip": a,
+        "blocks": [a],
+        "history": [],
+        "pending": null
+    });
+    fs::write(&legacy_path, serde_json::to_vec(&legacy_state).unwrap()).unwrap();
+    let loaded_legacy = State::load(&legacy_path).unwrap();
+    assert!(loaded_legacy.rules.terraces.is_empty());
+    assert_eq!(loaded_legacy.rules.terrace_height, None);
+    let legacy_world = loaded_legacy.world().unwrap();
+    assert!(legacy_world.get("terraces").is_none());
+    assert_eq!(loaded_legacy.plot(t0).unwrap()["status"], "protected");
+
+    // Snapshot with terrace rules: before activation - 1, next block is still < activation.
+    let terrace_rules = Rules {
+        network: Network::Regtest,
+        treasury: owner(3).to_string(),
+        epochs: vec![Epoch {
+            height: first_epoch,
+            mint_sats: 10_000,
+            btc_usd: 100_000,
+        }],
+        terraces: canonical.clone(),
+        terrace_height: Some(activation),
+    };
+    let mut state = State {
+        version: STATE_VERSION,
+        rules: terrace_rules,
+        height: activation - 2,
+        tip: b,
+        blocks: vec![a, b],
+        history: vec![],
+        pending: Some(BTreeMap::new()),
+    };
+    let pre_world = state.world().unwrap();
+    assert!(
+        pre_world.get("terraces").is_none(),
+        "must not emit terraces when next block is below terrace_height"
+    );
+    assert_eq!(state.plot(t0).unwrap()["status"], "protected");
+
+    // At height == activation - 1, next block == activation, so next-block payment is safe.
+    state.height = activation - 1;
+    state.tip = c;
+    state.blocks.push(c);
+    let ready_world = state.world().unwrap();
+    assert_eq!(ready_world["terraces"], json!(canonical));
+    assert_eq!(state.plot(t0).unwrap()["status"], "available");
+
+    // At height == activation, terraces remain emitted and snapshot round-trips cleanly.
+    state.height = activation;
+    state.tip = d;
+    state.blocks.push(d);
+    let active_world = state.world().unwrap();
+    assert_eq!(active_world["terraces"], json!(canonical));
+    let terrace_path = dir.join("terrace-v7.json");
+    state.write(&terrace_path).unwrap();
+    let reloaded = State::load(&terrace_path).unwrap();
+    assert_eq!(reloaded.rules, state.rules);
+    assert_eq!(reloaded.world().unwrap()["terraces"], json!(canonical));
+
+    fs::remove_dir_all(&dir).unwrap();
 }
