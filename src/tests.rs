@@ -523,6 +523,56 @@ fn buy_tx(
 }
 
 #[test]
+fn bitcoin_p2sh_treasury_only_receives_the_exact_claim_and_resale_payments() {
+    let redeem = ScriptBuf::from_bytes(vec![0x51]);
+    let treasury = Address::p2sh(&redeem, Network::Bitcoin).unwrap();
+    let mut config = rules();
+    config.treasury = treasury.to_string();
+    assert!(config.validate().is_err());
+    config.treasury = Address::p2sh(&redeem, Network::Regtest)
+        .unwrap()
+        .to_string();
+    assert!(config.validate().is_err());
+    config.network = Network::Signet;
+    assert!(config.validate().is_err());
+    config.network = Network::Bitcoin;
+    assert!(config.validate().is_err());
+    config.treasury = treasury.to_string();
+    let mut registry = Registry::new(&config, &[]).unwrap();
+    let mut log = vec![];
+    let mut mint = claim(104, 1);
+    apply(&mut registry, &mut log, &mint);
+    mint.output[1].script_pubkey = treasury.script_pubkey();
+    mint.output[1].value = Amount::from_sat(2_000);
+    apply(&mut registry, &mut log, &mint);
+    mint.output[1].value = Amount::from_sat(12_000);
+    mint.output[0].script_pubkey = treasury.script_pubkey();
+    apply(&mut registry, &mut log, &mint);
+    assert!(log.is_empty());
+    mint.output[0] = out(1, 546);
+    apply(&mut registry, &mut log, &mint);
+    assert_eq!(registry.titles[&104].paid_sats, 10_000);
+    let list = open_list(anchor(&registry), 1);
+    apply(&mut registry, &mut log, &list);
+    let mut sale = buy_tx(
+        104,
+        2,
+        1,
+        mint.compute_txid(),
+        list.compute_txid(),
+        12_400,
+        600,
+        1,
+    );
+    apply(&mut registry, &mut log, &sale);
+    assert_eq!(registry.titles[&104].owner, owner(1).script_pubkey());
+    sale.output[2].script_pubkey = treasury.script_pubkey();
+    apply(&mut registry, &mut log, &sale);
+    assert_eq!(registry.titles[&104].owner, owner(2).script_pubkey());
+    assert_eq!(registry.titles[&104].paid_sats, 13_000);
+}
+
+#[test]
 fn successor_deed_open_sale_same_block_order_and_invalid_first() {
     let rules = rules();
     let mut r = Registry::new(&rules, &[]).unwrap();

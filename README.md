@@ -105,7 +105,9 @@ blockline-indexer quote LAST_PAID_SATS
 
 Plot `h` is keyed by **height**, not block hash. The [base survey](plots.bin) fixes **1,188,106 buildable plots** across heights `0..=2,100,000`. A registry can also activate **832 hillside terraces**. Nothing is pre-minted. The Tree of Life (#0), stations, lakes and their banks, home and reserved corridors such as #842105 stay public. So do the monuments to Bitcoin's history: #170, #57043, #74638, #173805, #225430, #478558, #481824, #709632, #767430, #774628 and every halving.
 
-A registry is defined by the network, protocol version, survey bitmap, Taproot treasury and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 7); this format accepts v2 successor-deed purchases signed by a one-time key.
+A registry is defined by the network, protocol version, survey bitmap, treasury address and ordered mint epochs. Changing any of these requires explicit agreement and a separate snapshot. The treasury can receive payments at a Taproot address or, on Bitcoin mainnet only, a P2SH address. Titles still require Taproot.
+
+Each epoch pins a whole-dollar BTC/USD rate (`btc_usd`, 1–400,000,000) alongside the land price. A new deed costs an additional **$2**, converted to sats as `floor((200000000 + floor(btc_usd / 2)) / btc_usd)`. Only the land price counts toward resale. Never use a live price during historical validation. To change the rate, agree on a new epoch and activation height before accepting claims. Rebuild previous test snapshots into a new file (state format 7); this format accepts v2 successor-deed purchases signed by a one-time key.
 
 <details>
 <summary><strong>Bitmap encoding and mint epochs</strong></summary>
@@ -169,7 +171,7 @@ There are exactly two outputs, in order:
 | Index | Destination | Value |
 | ---: | :--- | ---: |
 | 0 | Owner's P2TR title | 546 sats |
-| 1 | Treasury P2TR | Epoch mint price + $2 service fee |
+| 1 | Configured treasury | Epoch mint price + $2 service fee |
 
 At the example $46,631/BTC rate, a 10,000 sat plot pays 14,289 sats to the treasury. Fund the commit for postage, mint, service and network fees. There is no reveal change output. Every live title is output 0 with exactly 546 sats, at a P2TR script distinct from the treasury. The script identifies the owner. The inscribed sat stays at offset zero.
 
@@ -233,7 +235,7 @@ When an owner lists a plot with `BL2L`, any buyer can purchase it at the fixed r
 | ---: | :--- | ---: |
 | 0 | Buyer's P2TR successor title (distinct from treasury and seller) | 546 sats |
 | 1 | Current owner's P2TR script | Quoted seller proceeds |
-| 2 | Treasury P2TR | Quoted service fee |
+| 2 | Configured treasury | Quoted service fee |
 
 On the first valid confirmed `buy`, the deed and live anchor become `<buy_txid>i0` and `<buy_txid>:0`, ownership transfers to the buyer at the new `paid_sats`, `listed` and `open_sale` reset to `false`, active builds on the plot are cleared, and the previous listing anchor is retired (later spends of the retired anchor do not freeze the successor deed). Stale, unlisted, or `BL1L`-listed purchases are ignored. With `--mempool`, valid unconfirmed purchases are recorded in the snapshot's `pending` map and shown in `plot` as advisory `candidates` while `status` stays `"listed"`.
 
