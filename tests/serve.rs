@@ -42,12 +42,17 @@ fn serves_the_game_and_withdraws_stale_ownership() {
     let cli = dir.join("core");
     fs::write(&cli,r#"#!/bin/sh
 [ "$1" = -signet ] || exit 1
+height=105
+if [ -f "$0.moved" ]; then height=106; fi
 case "$2 $3" in
  'getblockhash 0') echo 00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6 ;;
- 'getblockcount ') echo 105 ;;
- 'getblockhash 105') printf '%064d\n' 105 ;;
- 'getblockchaininfo ') printf '{"chain":"signet","blocks":105,"headers":105,"bestblockhash":"%064d","mediantime":%s,"initialblockdownload":false,"pruned":false}\n' 105 "$(date +%s)" ;;
- 'getindexinfo txindex') if [ -f "$0.behind" ]; then echo '{}'; else echo '{"txindex":{"synced":true,"best_block_height":105}}'; fi ;;
+ 'getblockcount ')
+    # Advance during the first sync. Require its checkpoint before serving the new tip.
+    if [ "$height" = 106 ] && [ ! -f "$(dirname "$0")/index.json" ]; then exit 1; fi
+    touch "$0.moved"; echo "$height" ;;
+ 'getblockhash 105'|'getblockhash 106') printf '%064d\n' "$3" ;;
+ 'getblockchaininfo ') printf '{"chain":"signet","blocks":%d,"headers":%d,"bestblockhash":"%064d","mediantime":%s,"initialblockdownload":false,"pruned":false}\n' "$height" "$height" "$height" "$(date +%s)" ;;
+ 'getindexinfo txindex') if [ -f "$0.behind" ]; then echo '{}'; else echo '{"txindex":{"synced":true,"best_block_height":106}}'; fi ;;
  *) exit 1 ;;
 esac
 "#).unwrap();
@@ -84,8 +89,8 @@ esac
         }
     };
     let world: Value = serde_json::from_slice(&until("HTTP/1.1 200")).unwrap();
-    assert_eq!(world["height"], 105);
-    assert_eq!(world["tip"], format!("{:064}", 105));
+    assert_eq!(world["height"], 106);
+    assert_eq!(world["tip"], format!("{:064}", 106));
     assert!(world["checked"].is_u64() && world["titles"].is_array());
     let preflight = request(address, "OPTIONS", path).0;
     assert!(

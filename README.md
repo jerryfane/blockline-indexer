@@ -53,7 +53,7 @@ cargo build --locked --release
 ./target/release/blockline-indexer serve rules-signet.json ../blockline-signet-state --port 47822 -- -signet
 ```
 
-`serve` binds only to loopback (`127.0.0.1:<port>`, default `47822`), syncs continuously in the background (default `--interval 15`, range `1–300` seconds), persists `index.json` atomically inside `STATE_DIR`, and exposes only two read-only HTTP routes:
+`serve` binds only to loopback (`127.0.0.1:<port>`, default `47822`), syncs continuously in the background (default `--interval 15`, range `1–120` seconds), persists `index.json` atomically inside `STATE_DIR`, and exposes only two read-only HTTP routes:
 
 | Route | Content |
 | :--- | :--- |

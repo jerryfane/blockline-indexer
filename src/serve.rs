@@ -7,8 +7,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use bitcoin::{blockdata::constants::genesis_block, BlockHash, Network};
 use std::{
-    env,
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::Path,
@@ -43,11 +42,7 @@ type Published = RwLock<Option<Feed>>;
 
 fn healthy(core: &Core, network: Network) -> Result<(u32, BlockHash)> {
     let info = core.blockchain_info()?;
-    let chain = if network == Network::Bitcoin {
-        "main"
-    } else {
-        "signet"
-    };
+    let chain = network.to_core_arg();
     ensure!(
         info.chain == chain && core.hash(0)? == genesis_block(network).block_hash(),
         "wrong Core network"
@@ -102,10 +97,15 @@ fn refresh(
     }
     state.sync(core, false)?;
     let json = serde_json::to_vec(&state.export(true)?)?;
-    ensure!(
-        healthy(core, rules.network)? == (state.height, state.tip),
-        "Core moved during sync"
-    );
+    // Save a verified prefix even when another block arrived during backfill.
+    // It is safe to resume from that point, but not to serve it as current.
+    let latest = healthy(core, rules.network)?;
+    if latest != (state.height, state.tip) {
+        if latest.0 > state.height && core.hash(state.height)? == state.tip {
+            state.write(path)?;
+        }
+        bail!("Core moved during sync");
+    }
     let checked = now_ms()?;
     state.write(path)?;
     let world = Arc::new(World {
@@ -133,32 +133,18 @@ pub fn run(args: &[String]) -> Result<()> {
         rest = more;
     }
     ensure!(
-        (1..=300).contains(&interval),
-        "interval must be 1–300 seconds"
+        (1..=120).contains(&interval),
+        "interval must be 1–120 seconds"
     );
-    let flags = match rest {
-        [] => vec![],
-        [dash, opts @ ..] if dash == "--" => opts.to_vec(),
-        _ => bail!(USAGE),
-    };
-    let rules: Rules = serde_json::from_reader(File::open(config)?)?;
-    rules.validate()?;
+    let (rules, core) = crate::inputs(config, rest)?;
     let route = match rules.network {
         Network::Signet => "/r/blockline-signet",
         Network::Bitcoin => "/r/blockline-bitcoin",
         _ => bail!("serve requires Signet or Bitcoin rules"),
     };
-    let core = Core::new(
-        env::var_os("BITCOIN_CLI")
-            .unwrap_or_else(|| "bitcoin-cli".into())
-            .into(),
-        flags,
-    )?;
     fs::create_dir_all(dir)?;
     let path = Path::new(dir).join("index.json");
-    if path.try_exists()? {
-        State::open(&path, &rules)?;
-    }
+    State::open(&path, &rules)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     eprintln!(
         "Blockline registry: http://{} ({route})",
@@ -189,7 +175,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             let _ = respond(stream, route, &shared);
                         }
                         Err(e) => {
-                            eprintln!("Accept failed: {e}");
+                            let _ = writeln!(std::io::stderr(), "Accept failed: {e}");
                             thread::sleep(Duration::from_secs(1));
                         }
                     }

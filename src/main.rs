@@ -72,8 +72,19 @@ impl State {
 
     fn write(&self, path: &Path) -> Result<()> {
         let mut name = path.as_os_str().to_os_string();
-        name.push(format!(".{}.tmp", std::process::id()));
-        let mut file = BufWriter::new(File::create_new(&name)?);
+        let mut attempt = 0u64;
+        let mut file = loop {
+            let mut candidate = name.clone();
+            candidate.push(format!(".{}.{attempt}.tmp", std::process::id()));
+            match File::create_new(&candidate) {
+                Ok(file) => {
+                    name = candidate;
+                    break BufWriter::new(file);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let result = (|| -> Result<()> {
             serde_json::to_writer(&mut file, self)?;
             file.flush()?;
@@ -324,6 +335,23 @@ impl State {
     }
 }
 
+fn inputs(config: &str, options: &[String]) -> Result<(Rules, Core)> {
+    let flags = match options {
+        [] => vec![],
+        [dash, opts @ ..] if dash == "--" => opts.to_vec(),
+        _ => bail!(USAGE),
+    };
+    let core = Core::new(
+        env::var_os("BITCOIN_CLI")
+            .unwrap_or_else(|| "bitcoin-cli".into())
+            .into(),
+        flags,
+    )?;
+    let rules: Rules = serde_json::from_reader(File::open(config)?)?;
+    rules.validate()?;
+    Ok((rules, core))
+}
+
 fn run(args: &[String]) -> Result<Value> {
     match args {
         [cmd, amount] if cmd == "quote" => {
@@ -336,19 +364,7 @@ fn run(args: &[String]) -> Result<Value> {
         [cmd, config, path, rest @ ..] if cmd == "sync" => {
             let scan_pool = rest.first().is_some_and(|s| s == "--mempool");
             let options = &rest[usize::from(scan_pool)..];
-            let flags = match options {
-                [] => vec![],
-                [dash, opts @ ..] if dash == "--" => opts.to_vec(),
-                _ => bail!(USAGE),
-            };
-            let core = Core::new(
-                env::var_os("BITCOIN_CLI")
-                    .unwrap_or_else(|| "bitcoin-cli".into())
-                    .into(),
-                flags,
-            )?;
-            let rules: Rules = serde_json::from_reader(File::open(config)?)?;
-            rules.validate()?;
+            let (rules, core) = inputs(config, options)?;
             let genesis = core.hash(0)?;
             ensure!(
                 genesis == genesis_block(rules.network).block_hash(),

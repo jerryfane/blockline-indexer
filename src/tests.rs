@@ -1375,6 +1375,14 @@ fn world_and_plot_emit_terraces_only_when_next_block_payment_is_safe_and_migrate
     let active_world = state.world().unwrap();
     assert_eq!(active_world["terraces"], json!(canonical));
     let terrace_path = dir.join("terrace-v7.json");
+    // A previous container with the same PID died during an atomic save.
+    for suffix in ["", ".0"] {
+        let orphan = dir.join(format!(
+            "terrace-v7.json.{}{suffix}.tmp",
+            std::process::id()
+        ));
+        fs::write(orphan, b"partial").unwrap();
+    }
     state.write(&terrace_path).unwrap();
     let reloaded = State::load(&terrace_path).unwrap();
     assert_eq!(reloaded.rules, state.rules);
