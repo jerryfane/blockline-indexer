@@ -800,6 +800,19 @@ fn successor_deed_cancellation_stale_relist_and_builds() {
         json!([[104, format!("{deed1}i0")]])
     );
     assert_eq!(world["builds"][0]["owner"], owner(2).to_string());
+    let game = state.export(true).unwrap();
+    let current = game["titles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["plot"] == 104)
+        .unwrap();
+    assert_eq!(current["deed"], game["builds"][0]["deeds"][0][1]);
+    assert_eq!(current["owner"], owner(2).to_string());
+    assert_eq!(current["paid_sats"], 13_000);
+    assert_eq!(current["anchor"], format!("{deed1}:0"));
+    assert_eq!(current["status"], "owned");
+    assert_eq!(current["open_sale"], false);
 
     // Second-generation successor sale must reference deed1 (not original claim104).
     let list3 = open_list(anchor(&r), 2);
@@ -1362,6 +1375,14 @@ fn world_and_plot_emit_terraces_only_when_next_block_payment_is_safe_and_migrate
     let active_world = state.world().unwrap();
     assert_eq!(active_world["terraces"], json!(canonical));
     let terrace_path = dir.join("terrace-v7.json");
+    // A previous container with the same PID died during an atomic save.
+    for suffix in ["", ".0"] {
+        let orphan = dir.join(format!(
+            "terrace-v7.json.{}{suffix}.tmp",
+            std::process::id()
+        ));
+        fs::write(orphan, b"partial").unwrap();
+    }
     state.write(&terrace_path).unwrap();
     let reloaded = State::load(&terrace_path).unwrap();
     assert_eq!(reloaded.rules, state.rules);

@@ -1,5 +1,6 @@
 mod core;
 mod land;
+mod serve;
 mod wire;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -17,7 +18,7 @@ use std::{
 };
 
 const STATE_VERSION: u32 = 7;
-const USAGE:&str="blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer world STATE.json\nblockline-indexer quote PREVIOUS_SATS";
+const USAGE: &str = "blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer serve RULES.json STATE_DIR [--port PORT] [--interval SECONDS] [-- BITCOIN-CLI-OPTIONS...]\nblockline-indexer plot STATE.json HEIGHT\nblockline-indexer world STATE.json\nblockline-indexer quote PREVIOUS_SATS";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +34,26 @@ struct State {
 }
 
 impl State {
+    fn open(path: &Path, rules: &Rules) -> Result<Self> {
+        if path.try_exists()? {
+            let saved = Self::load(path)?;
+            ensure!(
+                saved.rules == *rules,
+                "different protocol settings; rebuild in a separate state file"
+            );
+            return Ok(saved);
+        }
+        Ok(Self {
+            version: STATE_VERSION,
+            rules: rules.clone(),
+            height: 0,
+            tip: genesis_block(rules.network).block_hash(),
+            blocks: vec![],
+            history: vec![],
+            pending: None,
+        })
+    }
+
     fn load(path: &Path) -> Result<Self> {
         let state: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         state.rules.validate()?;
@@ -51,8 +72,19 @@ impl State {
 
     fn write(&self, path: &Path) -> Result<()> {
         let mut name = path.as_os_str().to_os_string();
-        name.push(format!(".{}.tmp", std::process::id()));
-        let mut file = BufWriter::new(File::create_new(&name)?);
+        let mut attempt = 0u64;
+        let mut file = loop {
+            let mut candidate = name.clone();
+            candidate.push(format!(".{}.{attempt}.tmp", std::process::id()));
+            match File::create_new(&candidate) {
+                Ok(file) => {
+                    name = candidate;
+                    break BufWriter::new(file);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let result = (|| -> Result<()> {
             serde_json::to_writer(&mut file, self)?;
             file.flush()?;
@@ -183,6 +215,10 @@ impl State {
     }
 
     fn world(&self) -> Result<Value> {
+        self.export(false)
+    }
+
+    fn export(&self, with_titles: bool) -> Result<Value> {
         let registry = Registry::new(&self.rules, &self.history)?;
         let mut builds = Vec::new();
         for (h, event) in self.displays() {
@@ -190,11 +226,15 @@ impl State {
                 continue;
             }
             let build = event.build.as_ref().context("missing indexed build")?;
-            let deeds: Vec<_> = build
-                .plots
-                .iter()
-                .map(|&plot| (plot, format!("{}i0", registry.titles[&plot].deed)))
-                .collect();
+            let mut deeds = Vec::with_capacity(build.plots.len());
+            for plot in &build.plots {
+                let t = registry.titles.get(plot).context("missing build title")?;
+                ensure!(
+                    t.anchor.is_some() && t.owner == event.title.owner,
+                    "inconsistent build title"
+                );
+                deeds.push((plot, format!("{}i0", t.deed)));
+            }
             builds.push(json!({
                 "id":format!("{}i0",event.txid),"height":event.height,
                 "position":event.tx_index,"deeds":deeds,"body":build.body,
@@ -209,6 +249,24 @@ impl State {
         let next_height = self.height.saturating_add(1);
         if self.rules.terraces_active_at(next_height) && self.rules.epoch(next_height).is_some() {
             world["terraces"] = json!(self.rules.terraces);
+        }
+        if with_titles {
+            let mut titles = Vec::with_capacity(registry.titles.len());
+            for (plot, t) in &registry.titles {
+                let status = if t.anchor.is_none() {
+                    "frozen"
+                } else if t.listed {
+                    "listed"
+                } else {
+                    "owned"
+                };
+                titles.push(json!({
+                    "plot":plot, "status":status, "owner":Address::from_script(&t.owner,self.rules.network)?.to_string(),
+                    "anchor":t.anchor.map(|a| a.to_string()), "deed":format!("{}i0",t.deed),
+                    "paid_sats":t.paid_sats, "open_sale":t.open_sale
+                }));
+            }
+            world["titles"] = Value::Array(titles);
         }
         Ok(world)
     }
@@ -277,6 +335,23 @@ impl State {
     }
 }
 
+fn inputs(config: &str, options: &[String]) -> Result<(Rules, Core)> {
+    let flags = match options {
+        [] => vec![],
+        [dash, opts @ ..] if dash == "--" => opts.to_vec(),
+        _ => bail!(USAGE),
+    };
+    let core = Core::new(
+        env::var_os("BITCOIN_CLI")
+            .unwrap_or_else(|| "bitcoin-cli".into())
+            .into(),
+        flags,
+    )?;
+    let rules: Rules = serde_json::from_reader(File::open(config)?)?;
+    rules.validate()?;
+    Ok((rules, core))
+}
+
 fn run(args: &[String]) -> Result<Value> {
     match args {
         [cmd, amount] if cmd == "quote" => {
@@ -289,43 +364,14 @@ fn run(args: &[String]) -> Result<Value> {
         [cmd, config, path, rest @ ..] if cmd == "sync" => {
             let scan_pool = rest.first().is_some_and(|s| s == "--mempool");
             let options = &rest[usize::from(scan_pool)..];
-            let flags = match options {
-                [] => vec![],
-                [dash, opts @ ..] if dash == "--" => opts.to_vec(),
-                _ => bail!(USAGE),
-            };
-            let core = Core::new(
-                env::var_os("BITCOIN_CLI")
-                    .unwrap_or_else(|| "bitcoin-cli".into())
-                    .into(),
-                flags,
-            )?;
-            let rules: Rules = serde_json::from_reader(File::open(config)?)?;
-            rules.validate()?;
+            let (rules, core) = inputs(config, options)?;
             let genesis = core.hash(0)?;
             ensure!(
                 genesis == genesis_block(rules.network).block_hash(),
                 "node is on a different network"
             );
             let path = Path::new(path);
-            let mut state = if path.try_exists()? {
-                let saved = State::load(path)?;
-                ensure!(
-                    saved.rules == rules,
-                    "different protocol settings; rebuild in a separate state file"
-                );
-                saved
-            } else {
-                State {
-                    version: STATE_VERSION,
-                    rules,
-                    height: 0,
-                    tip: genesis,
-                    blocks: vec![],
-                    history: vec![],
-                    pending: None,
-                }
-            };
+            let mut state = State::open(path, &rules)?;
             state.sync(&core, scan_pool)?;
             state.write(path)?;
             Ok(
@@ -338,6 +384,9 @@ fn run(args: &[String]) -> Result<Value> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|cmd| cmd == "serve") {
+        return serve::run(&args[1..]);
+    }
     println!("{}", serde_json::to_string_pretty(&run(&args)?)?);
     Ok(())
 }

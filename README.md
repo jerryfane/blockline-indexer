@@ -9,7 +9,8 @@
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#run-a-local-index">Run a local index</a> ·
+  <a href="#serve-a-local-registry-for-blockline">Serve for Blockline</a> ·
+  <a href="#run-a-local-index">CLI snapshots</a> ·
   <a href="#protocol">Protocol</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="LICENSE">MIT license</a>
@@ -20,7 +21,7 @@ A Bitcoin block height is a place on the Blockline map. A player can claim a bui
 Anyone with the same rules and Bitcoin blocks can reconstruct the registry. No publisher database, privileged minter or `ord` index required. The CLI reads transactions; it never signs or broadcasts them.
 
 > [!WARNING]
-> **Experimental · regtest only.** There is no live deployment or official treasury. The public preview mixes a labeled regtest snapshot with separate local simulations. Don't use real funds: a losing claim or open-sale purchase can still pay, and an ordinary wallet transfer can permanently freeze a deed.
+> **Signet rules are live; Bitcoin mainnet activation is not yet published.** Official Signet rules are shipped in [`rules-signet.json`](rules-signet.json) (Signet test sats only). Do not guess a Bitcoin mainnet activation height or treasury address—wait for published mainnet rules. A losing claim or open-sale purchase can still pay, and an ordinary wallet transfer can permanently freeze a deed.
 
 ## Quickstart
 
@@ -34,9 +35,42 @@ cargo run --locked -- quote 10000
 
 A plot last bought for **10,000 sats** can sell for **13,000 sats**. The seller receives **12,400** and the treasury receives **600**. The fee is 20% of the gain, not 20% of the sale price. Bitcoin transaction fees are separate.
 
+## Serve a local registry for Blockline
+
+Run your own land registry against Bitcoin Core. The game uses its host by default. Choosing another registry changes where it reads ownership, listings and buildings, not the rules or the fee recipient.
+
+### Requirements
+
+- A synced, non-pruned Bitcoin Core node with `txindex=1` (transaction index fully synced).
+- `bitcoin-cli` on `PATH` (or set `BITCOIN_CLI` to its executable path), using cookie auth or `bitcoin.conf` rather than `-rpcpassword` on the command line.
+- The official rules file for your network ([`rules-signet.json`](rules-signet.json) for Signet; official Bitcoin mainnet rules will be published when mainnet activates).
+- A dedicated writable state directory owned by `serve` (reusing a directory with different rules is rejected).
+
+### Run on Signet
+
+```sh
+cargo build --locked --release
+./target/release/blockline-indexer serve rules-signet.json ../blockline-signet-state --port 47822 -- -signet
+```
+
+`serve` binds only to loopback (`127.0.0.1:<port>`, default `47822`), syncs continuously in the background (default `--interval 15`, range `1–120` seconds), persists `index.json` atomically inside `STATE_DIR`, and exposes only two read-only HTTP routes:
+
+| Route | Content |
+| :--- | :--- |
+| `/r/blockline-signet` (or `/r/blockline-bitcoin`) | Live `blockline-world/1` JSON feed (`claimed`, `titles`, `builds`, active `terraces`, and `checked` ms). |
+| `/r/blockline-plots` | Raw [`plots.bin`](plots.bin) plot survey bitmap (`application/octet-stream`). |
+
+- **No private RPC is exposed.** Only `GET`, `HEAD`, and `OPTIONS` on those two routes are accepted; everything else returns `404` or `405`.
+- **Browser CORS & loopback preflight.** Responses include read-only CORS headers (`Access-Control-Allow-Origin: *`) and Private Network Access preflight (`Access-Control-Allow-Private-Network: true`) so the browser game can read `http://127.0.0.1:<port>` directly.
+- **Safe failure.** If Bitcoin Core is unreachable, in initial block download, pruned, behind headers, stale, on the wrong network, or missing a synced `txindex`, the feed refuses to stamp `checked` and serves `503 Service Unavailable` with no internal error details.
+
+In Blockline, choose **Settings → Servers → Land registry → Other…**, enter `http://127.0.0.1:47822` and choose **Use**. Allow local network access if your browser asks. The game checks the map, network, fee address and current block before saving the setting and reloading. On a different device, use an HTTPS reverse proxy for just the two routes above, never the Bitcoin RPC port. For phone wallet approvals, set the same registry in the wallet browser too.
+
+Only select an indexer you trust: matching the block hash does not prove that the server reported every deed honestly. An unavailable custom registry leaves land actions offline. Choose **This site** to return to the default.
+
 ## Run a local index
 
-Use an isolated Bitcoin Core regtest node with `txindex=1`, a synced transaction index and historical blocks available. Put `bitcoin-cli` on `PATH` or set `BITCOIN_CLI` to its executable path. Use cookie authentication rather than putting passwords on the command line.
+For one-shot CLI snapshots or local regtest development, use an isolated Bitcoin Core node with `txindex=1`, a synced transaction index and historical blocks available. Put `bitcoin-cli` on `PATH` or set `BITCOIN_CLI` to its executable path. Use cookie authentication rather than putting passwords on the command line.
 
 ### 1. Choose the rules once
 
@@ -75,6 +109,7 @@ cargo build --locked
 
 ```text
 blockline-indexer sync RULES.json STATE.json [--mempool] [-- BITCOIN-CLI-OPTIONS...]
+blockline-indexer serve RULES.json STATE_DIR [--port PORT] [--interval SECONDS] [-- BITCOIN-CLI-OPTIONS...]
 blockline-indexer plot STATE.json HEIGHT
 blockline-indexer world STATE.json
 blockline-indexer quote LAST_PAID_SATS
