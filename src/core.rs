@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -6,6 +7,7 @@ use std::str::FromStr;
 use anyhow::{bail, Context, Result};
 use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::{Block, BlockHash, OutPoint, Transaction, TxOut, Txid};
+use serde::Deserialize;
 
 const MAX_STDERR_BYTES: usize = 256;
 
@@ -14,6 +16,24 @@ const DISALLOWED_CLI_FLAGS: &[&str] = &[
 ];
 
 const SENSITIVE_CLI_FLAGS: &[&str] = &["rpcpassword", "stdinrpcpass", "stdinwalletpassphrase"];
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlockchainInfo {
+    pub chain: String,
+    pub blocks: u32,
+    pub headers: u32,
+    pub bestblockhash: BlockHash,
+    pub time: Option<u64>,
+    pub mediantime: u64,
+    pub initialblockdownload: bool,
+    pub pruned: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TxIndexInfo {
+    pub synced: bool,
+    pub best_block_height: u32,
+}
 
 pub struct Core {
     cli: PathBuf,
@@ -43,6 +63,30 @@ impl Core {
             validate_cli_arg(arg)?;
         }
         Ok(Self { cli, args })
+    }
+
+    pub fn blockchain_info(&self) -> Result<BlockchainInfo> {
+        let out = self
+            .run_rpc("getblockchaininfo", &[])
+            .map_err(|err| format_cli_failure("getblockchaininfo", err))?;
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            bail!("bitcoin-cli getblockchaininfo returned empty output");
+        }
+        serde_json::from_str(trimmed).context("invalid JSON from bitcoin-cli getblockchaininfo")
+    }
+
+    pub fn txindex_info(&self) -> Result<Option<TxIndexInfo>> {
+        let out = self
+            .run_rpc("getindexinfo", &["txindex"])
+            .map_err(|err| format_cli_failure("getindexinfo", err))?;
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            bail!("bitcoin-cli getindexinfo txindex returned empty output");
+        }
+        let mut map: BTreeMap<String, TxIndexInfo> = serde_json::from_str(trimmed)
+            .context("invalid JSON from bitcoin-cli getindexinfo txindex")?;
+        Ok(map.remove("txindex"))
     }
 
     pub fn tip(&self) -> Result<u32> {
@@ -553,5 +597,51 @@ esac"#
 
         let bad_tip = StubCli::new("printf 'not-a-number\\n'");
         assert!(bad_tip.core(vec![]).tip().is_err());
+    }
+
+    #[test]
+    fn blockchain_and_txindex_info_parse_valid_and_reject_malformed() {
+        let stub = StubCli::new(&format!(
+            r#"case "$1" in
+    getblockchaininfo)
+        printf '{{"chain":"signet","blocks":337200,"headers":337200,"bestblockhash":"%s","time":1767000000,"mediantime":1766999400,"verificationprogress":0.999999,"initialblockdownload":false,"pruned":false}}\n' '{GENESIS_HASH}'
+        ;;
+    getindexinfo)
+        if [ "$2" = "txindex" ]; then
+            printf '{{"txindex":{{"synced":true,"best_block_height":337200}}}}\n'
+        else
+            exit 1
+        fi
+        ;;
+    *) exit 1 ;;
+esac"#
+        ));
+        let core = stub.core(vec![]);
+        let info = core.blockchain_info().expect("parse getblockchaininfo");
+        assert_eq!(info.chain, "signet");
+        assert_eq!(info.blocks, 337_200);
+        assert_eq!(info.headers, 337_200);
+        assert_eq!(info.time, Some(1_767_000_000));
+        assert!(!info.initialblockdownload);
+        assert!(!info.pruned);
+
+        let txindex = core
+            .txindex_info()
+            .expect("parse getindexinfo")
+            .expect("txindex present");
+        assert_eq!(
+            txindex,
+            TxIndexInfo {
+                synced: true,
+                best_block_height: 337_200,
+            }
+        );
+
+        let no_txindex = StubCli::new("printf '{}\\n'");
+        assert_eq!(no_txindex.core(vec![]).txindex_info().unwrap(), None);
+
+        let bad_json = StubCli::new("printf 'not-json\\n'");
+        assert!(bad_json.core(vec![]).blockchain_info().is_err());
+        assert!(bad_json.core(vec![]).txindex_info().is_err());
     }
 }

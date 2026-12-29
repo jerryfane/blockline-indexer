@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 const MAX_SATS: u64 = 21_000_000 * 100_000_000;
 pub const POSTAGE: u64 = 546;
-const MAP: &[u8; 262501] = include_bytes!("../plots.bin");
+pub const MAP: &[u8; 262501] = include_bytes!("../plots.bin");
 const CANONICAL_TERRACES_JSON: &str = include_str!("../terraces.json");
 const MONUMENTS: &[u32] = &[
     0, 170, 57_043, 74_638, 173_805, 225_430, 478_558, 481_824, 709_632, 767_430, 774_628,
